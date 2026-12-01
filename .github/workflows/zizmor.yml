@@ -1,0 +1,47 @@
+name: zizmor
+
+on:
+  push:
+    branches:
+      - master
+      - main
+      - "support/**"
+    paths:
+      - ".github/**"
+  pull_request:
+    branches:
+      - master
+      - main
+      - "support/**"
+    paths:
+      - ".github/**"
+  workflow_dispatch:
+
+# Nothing is granted by default; the job asks for what it needs.
+permissions: {}
+
+concurrency:
+  group: zizmor-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  zizmor:
+    name: Workflow security (zizmor)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read # clone the repository
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Findings become annotations on the run. Uploading them to code scanning would need `security-events: write`, which
+      # fork and Dependabot pull requests never get. The action installs a hash-pinned zizmor wheel, so the pin on the
+      # action fixes the zizmor version too.
+      - name: Audit workflows and Dependabot configuration
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          advanced-security: false
+          annotations: true

@@ -1,0 +1,67 @@
+name: audit
+
+# A new advisory must not turn unrelated pull requests red, so this runs on a schedule (and on demand) instead of on every
+# push. Pull requests are covered by the dependency-review workflow, and Dependabot raises alerts and security updates, but
+# only for the default branch: this is the only check of a support line's lockfile. Registry signatures are verified by
+# the ci workflow's package job on every push and pull request.
+on:
+  schedule:
+    # Mondays, off the hour, to spread GitHub's load.
+    - cron: "41 5 * * 1"
+  workflow_dispatch:
+
+# Nothing is granted by default; the job asks for what it needs.
+permissions: {}
+
+concurrency:
+  # An audit started by hand while the weekly one runs replaces it; both read the same lockfiles.
+  group: audit
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  audit:
+    name: Audit dependencies (${{ matrix.ref }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read # read the manifest and the lockfile of each line
+    strategy:
+      fail-fast: false
+      matrix:
+        # Every line that still publishes: master (`latest`) and each support line (`latest-<line>`).
+        ref:
+          - master
+          - support/0.1.x
+    steps:
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      # A scheduled run has the default branch's cache scope, so nothing from another branch may run in it: the two files
+      # are read as data, and npm audits the lockfile without installing anything.
+      - name: Fetch the manifest and the lockfile
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ matrix.ref }}
+        run: |
+          mkdir -p "${RUNNER_TEMP}/audit"
+          for file in package.json package-lock.json; do
+            gh api -H "Accept: application/vnd.github.raw+json" \
+              "repos/${GITHUB_REPOSITORY}/contents/${file}?ref=${REF}" > "${RUNNER_TEMP}/audit/${file}"
+          done
+
+      - name: Shipped dependencies have no high or critical advisory
+        run: npm audit --package-lock-only --omit=dev --audit-level=high
+        working-directory: ${{ runner.temp }}/audit
+
+      # For the log only: development-only advisories are Dependabot's to fix.
+      - name: List every advisory
+        continue-on-error: true
+        run: npm audit --package-lock-only
+        working-directory: ${{ runner.temp }}/audit

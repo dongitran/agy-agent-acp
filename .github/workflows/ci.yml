@@ -1,15 +1,21 @@
+# The npm trusted-publisher entry for agy-agent-acp names this file (ci.yml) and no environment, so the publish job has to
+# stay here, under this filename. npm does not validate the entry when it is saved: a mismatch shows up as E404 at publish
+# time.
+#
+# Releasing is merging a version bump. A push to master (or main) publishes under the dist-tag `latest`; a push to a support
+# line, support/<line>.x (support/0.1.x, cut from v0.1.4), publishes under `latest-<line>` and never `latest`. The `package`
+# job builds and verifies the tarball without any publish permission; `publish` installs and runs nothing from the
+# repository or its dependencies, and publishes exactly that file.
 name: ci
 
 on:
   workflow_dispatch:
     inputs:
       publish:
-        description: Publish agy-agent-acp to npm
+        description: Publish agy-agent-acp to npm (for a version npm already has, rehearse the publish instead)
         required: false
         type: boolean
         default: false
-  # support/<line>.x (support/0.1.x, cut from v0.1.4) keeps an older line alive. It is built and tested like master,
-  # and it publishes under its own dist-tag, never `latest` (the publish job's "Choose the npm dist-tag").
   push:
     branches:
       - master
@@ -21,29 +27,41 @@ on:
       - main
       - "support/**"
 
-permissions:
-  contents: read
+# Nothing is granted by default; every job asks for what it needs.
+permissions: {}
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # A new push to a pull request replaces that pull request's running checks. A push to a release branch or a manual run
+  # gets a group of its own, so it never cancels another run (least of all one that is publishing).
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    # bash -eo pipefail: a failing command on the left of a pipe fails the step.
+    shell: bash
 
 jobs:
-  ci:
-    name: Build, Lint, Typecheck, and Test agy-agent-acp
+  lint:
+    name: Lint and typecheck
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read # clone the repository
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
 
       - name: Install dependencies
-        run: npm ci
+        run: npm ci --ignore-scripts
 
       - name: Lint
         run: npm run lint
@@ -51,41 +69,170 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
+  test:
+    name: Test (Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read # clone the repository
+    strategy:
+      fail-fast: false
+      matrix:
+        # The README promises Node 20 and later. Node 20 reached end of life on 2026-04-30 and stays here until that promise
+        # changes; 22 (what the agent images run) and 24 are Maintenance LTS, 26 is Active LTS (nodejs/Release schedule).
+        node: [20, 22, 24, 26]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
       - name: Run unit tests with coverage
         run: npm run test:coverage
+
+  package:
+    name: Build and verify package
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read # clone the repository
+    outputs:
+      filename: ${{ steps.verify.outputs.filename }}
+      integrity: ${{ steps.verify.outputs.integrity }}
+      name: ${{ steps.verify.outputs.name }}
+      version: ${{ steps.verify.outputs.version }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          # This job builds what gets published: nothing in it may come from a cache another run could have written.
+          package-manager-cache: false
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Every installed package has a valid registry signature (and provenance where it has any)
+        run: npm audit signatures
 
       - name: Build
         run: npm run build
 
-      - name: Verify publish tarball
-        run: npm pack --dry-run
+      - name: Verify the tarball and run its binary
+        id: verify
+        run: npm run verify:package -- --out-dir "${RUNNER_TEMP}/package"
+
+      - name: Upload the verified tarball
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package
+          path: ${{ runner.temp }}/package/${{ steps.verify.outputs.filename }}
+          if-no-files-found: error
+          retention-days: 7
+
+  # One check that stands for all of the above: the branch ruleset requires this name, and publish waits for it.
+  gate:
+    name: CI gate
+    if: ${{ always() }}
+    needs:
+      - lint
+      - test
+      - package
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require every CI job to succeed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          for result in ${RESULTS}; do
+            if [ "${result}" != "success" ]; then
+              echo "::error::A required job ended as '${result}'."
+              exit 1
+            fi
+          done
 
   publish:
     name: Publish agy-agent-acp to npm
-    runs-on: ubuntu-latest
-    needs: ci
-    if: |
+    needs:
+      - gate
+      - package
+    if: >-
       (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish == true)) &&
       (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/support/'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # One publish at a time, in the order they queued; a publish that has started or is waiting is never cancelled.
+    concurrency:
+      group: npm-publish
+      cancel-in-progress: false
+      queue: max
+    # Any code that runs in this job could mint a publish token, so it runs none from the repository or its dependencies:
+    # no checkout, no install, no cache, and a tarball publish runs no lifecycle script (`prepublishOnly` would run the
+    # test suite here).
     permissions:
-      contents: read
-      id-token: write
+      id-token: write # npm trusted publishing: the OIDC token is exchanged for a publish token and signs the provenance
+    outputs:
+      # `true` only when this run really published the version; the release job reads it.
+      published: ${{ steps.publish.outputs.published }}
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+
+      - name: Require an npm that supports trusted publishing (11.5.1 or later)
+        run: |
+          npm_version="$(npm --version)"
+          if [ "$(printf '%s\n' 11.5.1 "${npm_version}" | sort -V | head -n 1)" != 11.5.1 ]; then
+            echo "::error::npm ${npm_version} cannot publish with a trusted publisher; 11.5.1 or later is required."
+            exit 1
+          fi
+          echo "npm ${npm_version}"
+
+      - name: Download the verified tarball
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package
+          path: ${{ runner.temp }}/package
+
+      # Another job of this run could have replaced the artifact; job outputs can only come from the package job.
+      - name: Check that it is the tarball the package job verified
+        env:
+          FILENAME: ${{ needs.package.outputs.filename }}
+          INTEGRITY: ${{ needs.package.outputs.integrity }}
+        run: |
+          actual="sha512-$(openssl dgst -sha512 -binary "${RUNNER_TEMP}/package/${FILENAME}" | base64 -w 0)"
+          if [ "${actual}" != "${INTEGRITY}" ]; then
+            echo "::error::${FILENAME} is not the tarball the package job verified (${actual}, expected ${INTEGRITY})."
+            exit 1
+          fi
+          echo "${FILENAME}: ${actual}"
 
       # `latest` stays on the newest line. support/0.1.x publishes 0.1.* under latest-0.1
       # (npm install agy-agent-acp@latest-0.1), and refuses a package.json version from another line.
       - name: Choose the npm dist-tag
         id: dist_tag
+        env:
+          VERSION: ${{ needs.package.outputs.version }}
         run: |
-          version="$(node -p "require('./package.json').version")"
           case "${GITHUB_REF}" in
             refs/heads/master | refs/heads/main)
               tag=latest
@@ -93,10 +240,10 @@ jobs:
             refs/heads/support/*)
               line="${GITHUB_REF#refs/heads/support/}"
               line="${line%.x}"
-              case "${version}" in
+              case "${VERSION}" in
                 "${line}".*) ;;
                 *)
-                  echo "::error::package.json has ${version}, which is not on the ${line} line of ${GITHUB_REF#refs/heads/}"
+                  echo "::error::package.json has ${VERSION}, which is not on the ${line} line of ${GITHUB_REF#refs/heads/}"
                   exit 1
                   ;;
               esac
@@ -107,29 +254,78 @@ jobs:
               exit 1
               ;;
           esac
-          echo "Publishing ${version} under the dist-tag ${tag}"
+          echo "Publishing ${VERSION} under the dist-tag ${tag}"
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
 
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Build
-        run: npm run build
-
-      - name: Check whether version is already published
+      - name: Check whether the version is already published
         id: publish_check
+        env:
+          PACKAGE: ${{ needs.package.outputs.name }}
+          VERSION: ${{ needs.package.outputs.version }}
         run: |
-          package_name="$(node -p "require('./package.json').name")"
-          package_version="$(node -p "require('./package.json').version")"
-          if npm view "${package_name}@${package_version}" version >/dev/null 2>&1; then
+          if npm view "${PACKAGE}@${VERSION}" version >/dev/null 2>&1; then
             echo "should_publish=false" >> "$GITHUB_OUTPUT"
-            echo "Version ${package_version} is already published. Skipping npm publish."
+            echo "Version ${VERSION} is already published. Skipping npm publish."
           else
             echo "should_publish=true" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Publish
+        id: publish
         if: steps.publish_check.outputs.should_publish == 'true'
         env:
           DIST_TAG: ${{ steps.dist_tag.outputs.tag }}
-        run: npm publish --provenance --access public --tag "${DIST_TAG}"
+          FILENAME: ${{ needs.package.outputs.filename }}
+        run: |
+          npm publish "${RUNNER_TEMP}/package/${FILENAME}" --provenance --access public --tag "${DIST_TAG}" --ignore-scripts
+          echo "published=true" >> "$GITHUB_OUTPUT"
+
+      # A manual run with publish=true for a version npm already has proves the publish path instead of publishing: npm
+      # exchanges this job's OIDC token for a publish token before it looks at --dry-run or at the versions on the registry,
+      # then stops short of the upload. --force only skips npm's own "already published" refusal, which comes after.
+      - name: Rehearse the publish (token exchange and dry run)
+        if: steps.publish_check.outputs.should_publish == 'false' && github.event_name == 'workflow_dispatch'
+        env:
+          DIST_TAG: ${{ steps.dist_tag.outputs.tag }}
+          FILENAME: ${{ needs.package.outputs.filename }}
+        run: |
+          log="${RUNNER_TEMP}/rehearsal.log"
+          npm publish "${RUNNER_TEMP}/package/${FILENAME}" --dry-run --force --provenance --access public \
+            --tag "${DIST_TAG}" --ignore-scripts --loglevel verbose 2>&1 | tee "${log}"
+          if ! grep -q "Successfully retrieved and set token" "${log}"; then
+            echo "::error::npm could not exchange this job's OIDC token for a publish token. Check the trusted publisher of agy-agent-acp on npmjs.com (workflow ci.yml, no environment)."
+            exit 1
+          fi
+          echo "The OIDC token exchange works and the tarball passes npm's checks; nothing was published."
+
+  # A tag and a GitHub Release for each version this workflow publishes, at the commit it was built from. It runs only after
+  # a real publish, so a run that published nothing creates nothing, and it holds the only write permission.
+  release:
+    name: Tag and release
+    needs:
+      - package
+      - publish
+    if: needs.publish.outputs.published == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write # create the tag and the GitHub Release
+    steps:
+      - name: Create the tag and the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.package.outputs.version }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          tag="v${VERSION}"
+          if gh release view "${tag}" >/dev/null 2>&1; then
+            echo "Release ${tag} already exists."
+            exit 0
+          fi
+          # GitHub's "latest" release follows npm's `latest`: a support line never takes it.
+          case "${GITHUB_REF}" in
+            refs/heads/support/*) latest=false ;;
+            *) latest=true ;;
+          esac
+          gh release create "${tag}" --target "${COMMIT}" --title "${tag}" --generate-notes --latest="${latest}"
