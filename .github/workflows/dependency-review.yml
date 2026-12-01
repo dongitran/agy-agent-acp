@@ -1,0 +1,40 @@
+name: dependency-review
+
+on:
+  pull_request:
+    branches:
+      - master
+      - main
+      - "support/**"
+
+# Nothing is granted by default; the job asks for what it needs.
+permissions: {}
+
+concurrency:
+  group: dependency-review-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    name: Dependency review
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read # clone the repository and read the dependency graph diff
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The findings are in the check and its job summary. No pull request comment: that would need `pull-requests: write`,
+      # which fork and Dependabot pull requests never get, and the check would fail on them for the wrong reason.
+      - name: Review dependency changes
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          # Only what ships can fail a pull request: a development-only advisory is Dependabot's to fix, not a block.
+          fail-on-scopes: runtime
+          fail-on-severity: moderate
+          # The licences of the runtime dependencies today (Apache-2.0, MIT) and their permissive peers; anything else,
+          # copyleft above all, needs a person to decide.
+          allow-licenses: MIT, Apache-2.0, ISC, BSD-2-Clause, BSD-3-Clause, 0BSD, BlueOak-1.0.0, CC0-1.0, Unlicense
