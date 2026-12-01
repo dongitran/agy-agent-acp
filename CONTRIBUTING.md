@@ -50,9 +50,13 @@ Dependabot proposes updates weekly, each release at least a week old. It leaves 
 - `@agentclientprotocol/sdk` is pinned to 1.7.0 for wire compatibility with buzz-acp.
 - OpenTelemetry's packages must move in lockstep, which Dependabot cannot do.
 - vitest's majors wait while CI tests Node 20.
+- TypeScript is two npm aliases, which Dependabot does not update. `tsc` is TypeScript 7, the native compiler, installed
+  as `@typescript/native`. TypeScript 7 has no JavaScript API, so the name `typescript` holds TypeScript 6.0's API
+  (`@typescript/typescript6`) for typescript-eslint. This is the setup the TypeScript 7.0 release notes recommend.
 
-Update those by hand: the ACP SDK and OpenTelemetry together with the agent images that install this package, and vitest
-when Node 20 leaves the matrix.
+Update those by hand: the ACP SDK and OpenTelemetry together with the agent images that install this package, vitest when
+Node 20 leaves the matrix, and the two TypeScript aliases with `npm install -D "@typescript/native@npm:typescript@^7.x.y"`
+and `"typescript@npm:@typescript/typescript6@^6.x.y"`. Keep the second one until typescript-eslint accepts TypeScript 7.
 
 ## Security
 
