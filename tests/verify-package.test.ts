@@ -1,7 +1,8 @@
 import { readFileSync } from "node:fs";
+import path from "node:path";
 import { describe, it, expect } from "vitest";
 // @ts-expect-error -- a plain ES module run by CI (`npm run verify:package`); it ships no type declarations
-import { ALLOWED_PATHS, LIMITS, REQUIRED_PATHS, findPackProblems } from "../scripts/verify-package.mjs";
+import { ALLOWED_PATHS, LIMITS, REQUIRED_PATHS, findPackProblems, parseArguments } from "../scripts/verify-package.mjs";
 
 interface PackFile {
   path: string;
@@ -90,6 +91,44 @@ describe("findPackProblems", () => {
   it("requires the metadata files and the binary", () => {
     expect(REQUIRED_PATHS).toEqual(["LICENSE", "README.md", "package.json", "dist/index.js"]);
     expect(ALLOWED_PATHS.length).toBeGreaterThan(0);
+  });
+});
+
+describe("parseArguments", () => {
+  it("packs, checks and smoke-tests when run without arguments", () => {
+    expect(parseArguments([])).toEqual({ mode: "full" });
+  });
+
+  it("only packs and checks with --out-dir, running no installed code", () => {
+    expect(parseArguments(["--out-dir", "out"])).toEqual({ mode: "pack", outDir: path.resolve("out") });
+  });
+
+  it("only smoke-tests the tarball given with --smoke", () => {
+    expect(parseArguments(["--smoke", "pkg.tgz"])).toEqual({ mode: "smoke", tarball: path.resolve("pkg.tgz") });
+  });
+
+  it.each([
+    [["--out-dir"], "--out-dir needs a directory"],
+    [["--smoke"], "--smoke needs a tarball"],
+    [["--out-dir", "out", "--smoke", "pkg.tgz"], "either --out-dir or --smoke"],
+    [["--keep"], "unknown argument: --keep"],
+  ])("rejects %j", (argv, message) => {
+    expect(() => parseArguments(argv)).toThrow(message);
+  });
+});
+
+describe("ci.yml", () => {
+  const workflow = readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8");
+
+  // The job whose tarball and sha512 the publish job trusts must run only what the lockfile pins; the smoke test installs
+  // the tarball's dependencies from the registry and runs them, so it lives in a job of its own.
+  it("packs without the smoke test in the package job", () => {
+    expect(workflow).toContain('npm run verify:package -- --out-dir "${RUNNER_TEMP}/package"');
+  });
+
+  it("smoke-tests the uploaded tarball in a separate job that the gate waits for", () => {
+    expect(workflow).toMatch(/node scripts\/verify-package\.mjs --smoke "\$\{RUNNER_TEMP\}\/package\/\$\{FILENAME\}"/);
+    expect(workflow).toMatch(/gate:[\s\S]*?needs:\s*\n(?:\s+- \w+\n)*\s+- smoke\n/);
   });
 });
 
