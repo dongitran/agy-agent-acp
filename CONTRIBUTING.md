@@ -48,9 +48,11 @@ The maintainer releases by bumping `package.json` in the pull request meant to s
 Dependabot proposes updates weekly, each release at least a week old. It leaves some packages alone on purpose:
 
 - `@agentclientprotocol/sdk` is pinned to 1.7.0 for wire compatibility with buzz-acp.
-- OpenTelemetry moves only by patches, because its packages must move in lockstep.
+- OpenTelemetry's packages must move in lockstep, which Dependabot cannot do.
+- vitest's majors wait while CI tests Node 20.
 
-Update those by hand, together with the agent images that install this package.
+Update those by hand: the ACP SDK and OpenTelemetry together with the agent images that install this package, and vitest
+when Node 20 leaves the matrix.
 
 ## Security
 

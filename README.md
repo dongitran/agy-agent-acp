@@ -269,8 +269,8 @@ npm install && npm run lint && npm run typecheck && npm test && npm run build &&
   publishes 0.1.x under `latest-0.1`. Publishing goes through npm trusted publishing with provenance, from a job that installs
   nothing and publishes the exact tarball CI verified. Each release gets a `vX.Y.Z` tag and a GitHub Release.
 - **Dependencies** are updated by Dependabot every week, each release at least seven days old. Dependency review checks every
-  pull request, and a weekly audit checks both lines. `@agentclientprotocol/sdk` stays pinned to 1.7.0, and OpenTelemetry
-  takes patches only. Both move by hand.
+  pull request, and a weekly audit checks both lines. `@agentclientprotocol/sdk`, pinned to 1.7.0, and OpenTelemetry, whose
+  packages move in lockstep, are updated by hand.
 - **Code and workflows** are scanned by CodeQL and zizmor, and every action is pinned to a commit SHA.
 
 See [CONTRIBUTING.md](./CONTRIBUTING.md) for the workflow and [SECURITY.md](./SECURITY.md) to report a vulnerability.
