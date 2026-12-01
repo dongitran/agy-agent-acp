@@ -88,6 +88,9 @@ updates:
       # (`latest-2`), which Dependabot does not follow: its first patch group (#18) split the tree into two copies of
       # core and resources. Moving to SDK 3.x is one migration, together with the rename of sdk-trace-node to sdk-trace.
       - dependency-name: "@opentelemetry/*"
+      # Not listed because Dependabot skips npm aliases on its own: `typescript` (TypeScript 6.0's API from
+      # @typescript/typescript6, for typescript-eslint) and `@typescript/native` (TypeScript 7, the `tsc` that builds).
+      # A bump of `typescript` itself to 7 cannot install: typescript-eslint needs the JavaScript API that 7 removed.
       # The types follow the oldest Node the package supports, not the newest Node.
       - dependency-name: "@types/node"
         update-types:
