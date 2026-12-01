@@ -1,0 +1,102 @@
+# Dependabot version updates. Security updates are separate: they open at once, ignore the cooldown, and need no entry
+# here (the `security` group below only bundles them), but they do respect the `ignore` rules of the npm entry.
+#
+# Runtime dependencies (`dependencies`) end up in the package that production agents install with
+# `npm install -g agy-agent-acp@<pin>`. Their pull requests are never merged unread, whatever CI says.
+version: 2
+
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    # A release must be a week old before it is proposed, so a hijacked release has time to be found and pulled.
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: ci(deps)
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+
+  # support/0.1.x still publishes (`latest-0.1`, which most agent images pin) and keeps its own copy of the workflows.
+  # Only its actions are kept current here: its npm dependencies take fixes only, found by the weekly audit workflow.
+  - package-ecosystem: github-actions
+    directory: /
+    target-branch: support/0.1.x
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: ci(deps)
+    groups:
+      github-actions-support-0-1:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+      semver-major-days: 14
+    # An exact pin moves to the new exact version; a range that already allows the new version gets a lockfile-only
+    # update, so this library never narrows the ranges its consumers resolve against.
+    versioning-strategy: increase-if-necessary
+    commit-message:
+      prefix: chore(deps)
+      prefix-development: chore(deps-dev)
+    # A dependency goes to the first group it matches. Families that must move together (one pins the other exactly, or
+    # they share a version) come as one pull request even for a major; any other major is a pull request of its own.
+    groups:
+      vitest:
+        patterns:
+          - vitest
+          - "@vitest/*"
+      typescript-eslint:
+        patterns:
+          - "@typescript-eslint/*"
+      # Only patches of the OpenTelemetry packages are proposed (see the ignore rule below), and as one pull request.
+      opentelemetry:
+        patterns:
+          - "@opentelemetry/*"
+        update-types:
+          - patch
+      dev-tooling:
+        dependency-type: development
+        update-types:
+          - minor
+          - patch
+      security:
+        applies-to: security-updates
+        patterns:
+          - "*"
+    ignore:
+      # Pinned to 1.7.0 for wire compatibility with buzz-acp: 1.9.0 changed session/new's `systemPrompt` and every turn
+      # failed with -32602. agent-infra's images install the same exact version beside the adapter and fail their build
+      # if npm nests another copy, so a move is made by hand together with agent-infra. Its alerts still show.
+      - dependency-name: "@agentclientprotocol/sdk"
+      # The OpenTelemetry API (below 1.10 for SDK 2.x), the SDK (2.x) and the experimental exporters (0.2xx) move in
+      # lockstep, so a minor or a major of one of them alone cannot even be installed (npm ERESOLVE: exporter 0.301 needs
+      # core 3.x, which needs API 1.10, which resources 2.x rejects). Moving to SDK 3.x is one migration, done by hand
+      # together with the rename of sdk-trace-node to sdk-trace.
+      - dependency-name: "@opentelemetry/*"
+        update-types:
+          - version-update:semver-minor
+          - version-update:semver-major
+      # The types follow the oldest Node the package supports, not the newest Node.
+      - dependency-name: "@types/node"
+        update-types:
+          - version-update:semver-major
