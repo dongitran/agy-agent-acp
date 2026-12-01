@@ -7,9 +7,12 @@
  *    does on an agent image, and its binary must print the package version and answer an ACP `initialize`. `agy` is
  *    kept off PATH: answering `initialize` must not need it.
  *
- * `npm run verify:package` runs it locally. CI runs it with `--out-dir <dir>`: the verified tarball stays in <dir> and,
- * under GitHub Actions, its `filename`, `integrity`, `name` and `version` become step outputs. The publish job publishes
- * exactly that file, after checking it against `integrity`.
+ * `npm run verify:package` does both. CI splits them, because step 2 runs code resolved from the registry, which the
+ * lockfile does not pin:
+ * - `--out-dir <dir>` does step 1 only: the tarball stays in <dir> and, under GitHub Actions, its `filename`,
+ *   `integrity`, `name` and `version` become step outputs. The publish job publishes exactly that file, after checking
+ *   it against `integrity`, so the job that produces both runs nothing but npm and the build.
+ * - `--smoke <tarball>` does step 2 only, in a job of its own that can fail the run but cannot change what is published.
  */
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
@@ -114,13 +117,15 @@ function checkInitialize(binary, cwd, env, version) {
 }
 
 /** Installs the tarball into an empty project and runs its binary; resolves with the problems found. */
-async function smokeTest(tarball, projectDir, version) {
+async function smokeTest(tarball, projectDir) {
   fs.writeFileSync(path.join(projectDir, "package.json"), JSON.stringify({ name: "verify-package-scratch", private: true }));
   try {
     execFileSync("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", tarball], { cwd: projectDir, stdio: "inherit" });
   } catch (error) {
     return [`installing the tarball failed: ${error.message}`];
   }
+  // The version the binary must report is the one in the tarball's own package.json.
+  const { version } = JSON.parse(fs.readFileSync(path.join(projectDir, "node_modules", "agy-agent-acp", "package.json"), "utf8"));
   const binary = path.join(projectDir, "node_modules", ".bin", "agy-agent-acp");
   const env = smokeEnvironment();
   let printed;
@@ -135,56 +140,88 @@ async function smokeTest(tarball, projectDir, version) {
   return checkInitialize(binary, projectDir, env, version);
 }
 
-/** The directory given with `--out-dir`, or undefined. */
-function outDirArgument(argv) {
-  const index = argv.indexOf("--out-dir");
-  if (index === -1) {
-    return undefined;
+/**
+ * What to do, from the command line: `{ mode: "full" }` (no arguments), `{ mode: "pack", outDir }` (`--out-dir <dir>`)
+ * or `{ mode: "smoke", tarball }` (`--smoke <tarball>`). Paths are resolved against the current directory.
+ */
+export function parseArguments(argv) {
+  const options = {};
+  for (let index = 0; index < argv.length; index += 1) {
+    const argument = argv[index];
+    if (argument === "--out-dir" || argument === "--smoke") {
+      const value = argv[index + 1];
+      if (!value || value.startsWith("--")) {
+        throw new Error(argument === "--out-dir" ? "--out-dir needs a directory" : "--smoke needs a tarball");
+      }
+      options[argument] = path.resolve(value);
+      index += 1;
+    } else {
+      throw new Error(`unknown argument: ${argument}`);
+    }
   }
-  const value = argv[index + 1];
-  if (!value) {
-    throw new Error("--out-dir needs a directory");
+  if (options["--out-dir"] && options["--smoke"]) {
+    throw new Error("use either --out-dir or --smoke, not both");
   }
-  return path.resolve(value);
+  if (options["--out-dir"]) {
+    return { mode: "pack", outDir: options["--out-dir"] };
+  }
+  if (options["--smoke"]) {
+    return { mode: "smoke", tarball: options["--smoke"] };
+  }
+  return { mode: "full" };
+}
+
+/** Prints the problems and sets a failing exit code; returns whether there were any. */
+function report(problems) {
+  for (const problem of problems) {
+    console.error(`verify-package: ${problem}`);
+  }
+  if (problems.length > 0) {
+    process.exitCode = 1;
+  }
+  return problems.length > 0;
 }
 
 async function main() {
-  const outDir = outDirArgument(process.argv.slice(2));
+  const options = parseArguments(process.argv.slice(2));
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "verify-package-"));
   try {
-    const packDir = outDir ?? scratch;
+    const projectDir = path.join(scratch, "project");
+    fs.mkdirSync(projectDir);
+    if (options.mode === "smoke") {
+      if (!report(await smokeTest(options.tarball, projectDir))) {
+        console.log(`verify-package: ${path.basename(options.tarball)} installs, prints its version and answers initialize`);
+      }
+      return;
+    }
+
+    const packDir = options.mode === "pack" ? options.outDir : scratch;
     fs.mkdirSync(packDir, { recursive: true });
     const output = execFileSync("npm", ["pack", "--json", "--ignore-scripts", "--pack-destination", packDir], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "inherit"],
     });
     const [pack] = JSON.parse(output);
-    const problems = findPackProblems(pack);
-    if (problems.length === 0) {
-      const projectDir = path.join(scratch, "project");
-      fs.mkdirSync(projectDir);
-      problems.push(...(await smokeTest(path.join(packDir, pack.filename), projectDir, pack.version)));
-    }
-    if (problems.length > 0) {
-      for (const problem of problems) {
-        console.error(`verify-package: ${problem}`);
-      }
-      process.exitCode = 1;
+    if (report(findPackProblems(pack))) {
       return;
     }
-    if (outDir && process.env.GITHUB_OUTPUT) {
-      const outputs = { filename: pack.filename, integrity: pack.integrity, name: pack.name, version: pack.version };
-      fs.appendFileSync(
-        process.env.GITHUB_OUTPUT,
-        Object.entries(outputs)
-          .map(([key, value]) => `${key}=${value}\n`)
-          .join(""),
-      );
+    const summary = `verify-package: ${pack.name}@${pack.version} has ${pack.entryCount} files (${pack.size} bytes packed)`;
+    if (options.mode === "pack") {
+      if (process.env.GITHUB_OUTPUT) {
+        const outputs = { filename: pack.filename, integrity: pack.integrity, name: pack.name, version: pack.version };
+        fs.appendFileSync(
+          process.env.GITHUB_OUTPUT,
+          Object.entries(outputs)
+            .map(([key, value]) => `${key}=${value}\n`)
+            .join(""),
+        );
+      }
+      console.log(`${summary}; kept ${path.join(packDir, pack.filename)} (not smoke-tested: run --smoke on it)`);
+      return;
     }
-    console.log(
-      `verify-package: ${pack.name}@${pack.version} has ${pack.entryCount} files (${pack.size} bytes packed); ` +
-        `its binary prints its version and answers initialize${outDir ? `; kept ${path.join(packDir, pack.filename)}` : ""}`,
-    );
+    if (!report(await smokeTest(path.join(packDir, pack.filename), projectDir))) {
+      console.log(`${summary}; its binary prints its version and answers initialize`);
+    }
   } finally {
     fs.rmSync(scratch, { recursive: true, force: true });
   }
