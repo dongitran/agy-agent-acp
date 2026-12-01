@@ -5,6 +5,8 @@
 **Agent Client Protocol (ACP) Adapter for Google Antigravity CLI (`agy`)**
 
 [![npm version](https://img.shields.io/npm/v/agy-agent-acp.svg?style=flat-square&color=blue)](https://www.npmjs.com/package/agy-agent-acp)
+[![CI](https://github.com/dongitran/agy-agent-acp/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/dongitran/agy-agent-acp/actions/workflows/ci.yml)
+[![CodeQL](https://github.com/dongitran/agy-agent-acp/actions/workflows/codeql.yml/badge.svg?branch=master)](https://github.com/dongitran/agy-agent-acp/actions/workflows/codeql.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square)](https://opensource.org/licenses/MIT)
 [![Node.js Version](https://img.shields.io/badge/node-%3E%3D20.0.0-brightgreen.svg?style=flat-square)](https://nodejs.org)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.x-blue?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
@@ -251,6 +253,27 @@ ENTRYPOINT ["agy-agent-acp"]
 | `session/update` | Notification | Streams `agent_message_chunk`, `tool_call`, and `usage_update` events. |
 | `session/cancel` | Request / Response | Interrupts running generation turns via process signals. |
 | `session/close` | Request / Response | Cleans up session resources and terminates background processes. |
+
+---
+
+## 🛠 Development and releases
+
+```bash
+npm install && npm run lint && npm run typecheck && npm test && npm run build && npm run verify:package
+```
+
+- **CI** (`.github/workflows/ci.yml`) runs on every pull request and push. It lints and typechecks, runs the tests on Node
+  20, 22, 24 and 26, then builds the tarball and verifies it: only `dist/`, the README, the licence and `package.json` may
+  ship, and the tarball, installed from the registry, must answer an ACP `initialize`. The `CI gate` check stands for all of it.
+- **Releases** are a merged version bump. `master` publishes 0.2.x under the npm dist-tag `latest`. `support/0.1.x`
+  publishes 0.1.x under `latest-0.1`. Publishing goes through npm trusted publishing with provenance, from a job that installs
+  nothing and publishes the exact tarball CI verified. Each release gets a `vX.Y.Z` tag and a GitHub Release.
+- **Dependencies** are updated by Dependabot every week, each release at least seven days old. Dependency review checks every
+  pull request, and a weekly audit checks both lines. `@agentclientprotocol/sdk` stays pinned to 1.7.0, and OpenTelemetry
+  takes patches only. Both move by hand.
+- **Code and workflows** are scanned by CodeQL and zizmor, and every action is pinned to a commit SHA.
+
+See [CONTRIBUTING.md](./CONTRIBUTING.md) for the workflow and [SECURITY.md](./SECURITY.md) to report a vulnerability.
 
 ---
 
