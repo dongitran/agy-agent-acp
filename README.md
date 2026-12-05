@@ -73,6 +73,7 @@ It bridges headless orchestrators (relays, bots, multi-agent frameworks) with `a
 - 🛡 **Resilient Process Supervision**: Robust JSON line buffering, error recovery, signal escalation (`SIGTERM` $\rightarrow$ `SIGKILL`), and crash isolation.
 - 🚨 **Failed Runs Fail the Turn**: When `agy` cannot run a turn (an `ERROR` result such as a 401 or 503 from the model API, or an `agy` that exits before answering), the prompt fails with a JSON-RPC error (`-32000`, message `agy: <agy's reason>`) instead of ending as if `agy` had answered, so the ACP client can retry it or tell the user.
 - 🔑 **Sign-in Retry**: `agy` gives its silent sign-in a fixed 10 seconds (no flag or setting changes it). When the stored access token has expired and the token refresh is slower than that, `agy` fails with `authentication failed or timed out` although the login is fine. If that happens before `agy` reported anything for the turn, the adapter runs the same prompt again on a fresh `agy` (twice by default, after 2 s and 4 s), sending the system prompt again.
+- 🔭 **Traces (OpenInference / Arize Phoenix)**: With `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` set, every turn is one trace: an `AGENT` span with the Buzz thread as `session.id`, one `LLM` span for each model call (its own start, end, tokens, model and — when `OTEL_CAPTURE_LLM_MESSAGES=true` — the messages it received, its answer with the tool calls it made, and its reasoning) and one `TOOL` span for each tool call. See [Traces](#-traces).
 - 📈 **Run Metrics (OTLP)**: With `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` set, every `agy` run is counted by how it ended — `ok`, `cancelled`, or `error` with a fixed class (`capacity`, `quota`, `unavailable`, `auth`, `timeout`, `network`, …) and its HTTP status — with its duration and tokens, pushed as OpenTelemetry metrics. See [Run metrics](#-run-metrics).
 - 🌐 **Docker & Multi-Arch Ready**: Built to operate seamlessly across Linux (x86_64 / arm64) and macOS environments.
 
@@ -166,6 +167,45 @@ npm link
 | `AGY_ACP_EXIT_AFTER_TURN` | `1`: end the `agy` process after each turn and start a fresh one for the next prompt (an idle `agy` holds 75-100 MB; useful when the client keeps many sessions open) | unset |
 
 `agy` itself is spawned as `agy` from `$PATH`, with the adapter's environment.
+
+---
+
+## 🔭 Traces
+
+Off unless `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` (or `OTEL_EXPORTER_OTLP_ENDPOINT`) is set; the OpenTelemetry SDK is not even
+loaded then. The spans follow the OpenInference conventions, so Arize Phoenix shows the turn, its calls, its tools and its
+session (`x-project-name` is `PHOENIX_PROJECT_NAME`, the bearer token `PHOENIX_API_KEY`). A turn's trace:
+
+```
+agent_turn                      AGENT  the Buzz thread's session.id, user.id (the sender), tag.tags, metadata.*, nostr.*, token totals
+├── llm:<model>                 LLM    model call 1: its messages in and out, tokens, reasoning
+├── tool:run_command            TOOL   a tool call: parameters, call id, error flag, output size, output (when captured)
+├── tool:mcp__knowledge__knowledge_search   an MCP tool, named by the tool behind agy's `call_mcp_tool`
+└── llm:<model>                 LLM    model call 2 …
+```
+
+`agy` reports a run as steps, not as messages. A model call is an `agent_response` step with its own token usage and
+duration, so each call gets an `LLM` span that starts when `agy` began it (the end less the duration) and ends when `agy`
+reported it done, with `llm.token_count.prompt` (input plus cache reads), `completion`, `total`, `prompt_details.cache_read`
+and `completion_details.reasoning` of that call alone. `agy` never reports what it sent to the model, so the messages of a
+call are rebuilt from what it did report — the system instructions, the earlier messages of the same `agy` conversation, this
+turn's user message, and each earlier call's answer (its text and its tool calls) with the results of those tools
+(`agy.messages.reconstructed` is true). The model and the reasoning text of a call come from `agy`'s own transcript
+(`~/.gemini/antigravity-cli/brain/<conversation>/.system_generated/logs/transcript.jsonl`, or `AGY_ACP_BRAIN_DIR`): the
+reasoning is `agy.thinking`, and is left out for a call that follows a tool whose output is not captured, since it may
+describe that output. A tool call in a message and its `TOOL` span share one id (`tool.call_id`).
+
+Every recorded text is redacted (known tokens and the process's own secrets) and cut to `AGY_ACP_TRACE_VALUE_CHARS`.
+
+| Variable | Description | Default |
+| :--- | :--- | :--- |
+| `OTEL_CAPTURE_LLM_MESSAGES` | `true`: the `LLM` spans carry `llm.input_messages.*`, `llm.output_messages.*`, `input.value`, `output.value` and `agy.thinking`. Anything else: only the model, tokens and timing | unset |
+| `OTEL_CAPTURE_TOOL_OUTPUT` | `true`: every tool's output is on its `TOOL` span and in the messages. A comma-separated list (`run_command,knowledge_*`; `*` matches any run of characters) names the tools whose output is captured, by `agy`'s name, by the MCP tool's own name or by `mcp__server__tool`. Otherwise the output's size only (`tool.output_bytes`) | unset |
+| `AGY_ACP_TRACE_VALUE_CHARS` | Longest text one recorded field holds before `... [TRUNCATED]` (512 – 262144) | `16384` |
+| `AGY_ACP_TRACE_MAX_MESSAGES` | Most messages one `LLM` span shows as its input: the system message and the newest of the rest (`agy.input_messages.omitted` counts the others) (4 – 500) | `60` |
+| `AGENT_ID`, `AGENT_COMMUNITY` | `agent.name` (`<community>-<id>`), `agent.id`, `metadata.project` | empty |
+| `AGY_MODEL` | The model name when neither `agy` nor its transcript names one | unset |
+| `AGY_ACP_BRAIN_DIR` | Where `agy` keeps its conversations | `~/.gemini/antigravity-cli/brain` |
 
 ---
 

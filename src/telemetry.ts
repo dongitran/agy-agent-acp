@@ -1,105 +1,68 @@
-import type { AgyUsage } from "./agy-process.js";
+import type { AgyUsage, ModelCallEvent } from "./agy-process.js";
 import type { Span } from "@opentelemetry/api";
+import type { SpanExporter } from "@opentelemetry/sdk-trace-node";
 import { Logger, getPackageVersion } from "./utils.js";
+import { redactSecrets, truncatePayload } from "./redact.js";
+import type { PlannerDetail } from "./transcript.js";
+import {
+  boundMessages,
+  buildTurn,
+  describeTool,
+  groupCalls,
+  mcpArguments,
+  messageAttributes,
+  renderAnswer,
+  renderMessages,
+  toJson,
+  toolOutputCaptured,
+  type ModelCallRecord,
+  type ToolRecord,
+  type TraceMessage,
+} from "./trace-messages.js";
 
-// Secret sanitization patterns
-const PREFIXED_PATTERNS = [
-  /nsec1[0-9a-z]{58}/g,
-  /sk-ant-[0-9a-zA-Z_\-\.]+/g,
-  /\bgl(pat|rt|dt|ptt|cbt|oas)-[0-9a-zA-Z_\-]+/g,
-  /\bgh[pousr]_[0-9a-zA-Z]{36}\b/g,
-  /ya29\.[0-9a-zA-Z_\-]+/g,
-  /1\/\/[0-9a-zA-Z_\-]+/g,
-  /\beyJ[a-zA-Z0-9_\-]{10,}\.eyJ[a-zA-Z0-9_\-]{10,}\.[a-zA-Z0-9_\-]+/g,
-];
+export { _resetProcessSecretsCache, redactSecrets, truncatePayload } from "./redact.js";
 
-let cachedProcessSecrets: string[] | null = null;
-
-export function _resetProcessSecretsCache(): void {
-  cachedProcessSecrets = null;
+/** What the turn's trace needs beyond the prompt: the conversation agy holds when the turn starts. */
+export interface TurnTraceInit {
+  /** The user's message of this turn, without the system instructions that may precede it. */
+  userText: string;
+  /** System instructions (when this agy is new), the earlier messages of its conversation, and this turn's user message. */
+  messages: TraceMessage[];
+  /** The ACP session's id (the Buzz thread's `session.id` is the thread root). */
+  acpSessionId?: string;
 }
 
-function getProcessSecrets(): string[] {
-  if (cachedProcessSecrets !== null) {
-    return cachedProcessSecrets;
-  }
-  const secrets: string[] = [];
-  const sensitiveKeys = [
-    "BUZZ_PRIVATE_KEY",
-    "BUZZ_AUTH_TAG",
-    "GITLAB_TOKEN",
-    "AGY_OAUTH_TOKEN_B64",
-    "PHOENIX_API_KEY",
-    "CLAUDE_CODE_OAUTH_TOKEN",
-    "MEETING_GATE_TOKEN",
-  ];
-
-  // Dynamic secret scanning: harvest any environment variable containing secret keywords
-  for (const [key, val] of Object.entries(process.env)) {
-    if (!val || typeof val !== "string" || val.length < 8) {continue;}
-    if (/(KEY|TOKEN|SECRET|AUTH|PASSWORD|PRIVATE|NSEC)/i.test(key)) {
-      secrets.push(val);
-      try {
-        const b64 = Buffer.from(val).toString("base64");
-        if (b64.length >= 8) {secrets.push(b64);}
-      } catch {
-        // ignore
-      }
-    }
-  }
-
-  for (const key of sensitiveKeys) {
-    const val = process.env[key];
-    if (val && typeof val === "string" && val.length >= 8) {
-      secrets.push(val);
-      try {
-        const b64 = Buffer.from(val).toString("base64");
-        if (b64.length >= 8) {secrets.push(b64);}
-      } catch {
-        // ignore
-      }
-    }
-  }
-
-  // Deduplicate and sort descending by length to replace longer strings first
-  cachedProcessSecrets = Array.from(new Set(secrets)).sort((a, b) => b.length - a.length);
-  return cachedProcessSecrets;
-}
-
-export function redactSecrets(input: unknown): string {
-  if (input === null || input === undefined) {
-    return "";
-  }
-  let text = typeof input === "string" ? input : JSON.stringify(input);
-
-  // 1. Exact match against known process secrets
-  const processSecrets = getProcessSecrets();
-  for (const secret of processSecrets) {
-    if (text.includes(secret)) {
-      text = text.split(secret).join("[REDACTED]");
-    }
-  }
-
-  // 2. Prefixed patterns (Nostr, Anthropic, GitLab, GitHub, Google OAuth, JWT)
-  for (const pattern of PREFIXED_PATTERNS) {
-    text = text.replace(pattern, "[REDACTED]");
-  }
-
-  return text;
-}
-
-export function truncatePayload(text: string, maxLen = 8192): string {
-  if (!text) {return "";}
-  if (text.length <= maxLen) {return text;}
-  return text.slice(0, maxLen) + "... [TRUNCATED]";
+/** What is known only when the turn ends. */
+export interface TurnEndDetails {
+  /** agy's transcript: the model and the reasoning of each model call, by step index. */
+  planner?: ReadonlyMap<number, PlannerDetail>;
+  /** The model agy reported in its `init` event. */
+  model?: string;
 }
 
 export interface TurnSpanHandle {
-  startToolSpan(stepIndex: number, toolName: string, toolParams: unknown): void;
-  endToolSpan(stepIndex: number, toolName: string, output?: string, error?: { type?: string; message?: string }): void;
+  startToolSpan(stepIndex: number, toolName: string, toolParams: unknown, startedAtMs?: number): void;
+  endToolSpan(
+    stepIndex: number,
+    toolName: string,
+    output?: string,
+    error?: { type?: string; message?: string },
+    endedAtMs?: number
+  ): void;
+  /** A model call finished: the span of the call is made when the turn ends, with its messages rebuilt. */
+  recordModelCall(call: ModelCallEvent): void;
   recordUsage(usage: AgyUsage): void;
-  /** CANCELLED leaves the spans' status unset (a cancel is not an error) and sets agy.stop_reason. */
-  end(status: "OK" | "ERROR" | "CANCELLED", outputValue?: string, failureKind?: string, errorMessage?: string): void;
+  /**
+   * CANCELLED leaves the spans' status unset (a cancel is not an error) and sets agy.stop_reason. Returns the messages
+   * the turn added to agy's conversation (its answers and the tool results), for the next turn's inputs.
+   */
+  end(
+    status: "OK" | "ERROR" | "CANCELLED",
+    outputValue?: string,
+    failureKind?: string,
+    errorMessage?: string,
+    details?: TurnEndDetails
+  ): TraceMessage[] | void;
 }
 
 export interface NostrMetadata {
@@ -162,7 +125,13 @@ export function parseNostrContext(text: string): NostrMetadata {
 }
 
 export interface TelemetryService {
-  startTurnSpan(sessionId: string, promptText: string, modelName?: string, nostrMeta?: NostrMetadata): TurnSpanHandle;
+  startTurnSpan(
+    sessionId: string,
+    promptText: string,
+    modelName?: string,
+    nostrMeta?: NostrMetadata,
+    trace?: TurnTraceInit
+  ): TurnSpanHandle;
   backgroundFlush(timeoutMs?: number): void;
   shutdown(): Promise<void>;
 }
@@ -179,9 +148,44 @@ function logExportError(logger: Logger | undefined, err: unknown): void {
   }
 }
 
-export async function initTelemetry(logger?: Logger): Promise<TelemetryService | null> {
+function envInt(name: string, fallback: number, min: number, max: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === "") {
+    return fallback;
+  }
+  const value = Number(raw);
+  return Number.isInteger(value) ? Math.min(max, Math.max(min, value)) : fallback;
+}
+
+/** Bounds of what a trace records, read when a turn starts: one recorded field, and the messages one model call shows. */
+function traceLimits(): { valueChars: number; maxMessages: number } {
+  return {
+    valueChars: envInt("AGY_ACP_TRACE_VALUE_CHARS", 16384, 512, 262144),
+    maxMessages: envInt("AGY_ACP_TRACE_MAX_MESSAGES", 60, 4, 500),
+  };
+}
+
+/** OTEL_CAPTURE_LLM_MESSAGES=true: the model calls' messages and reasoning are in the trace. */
+export function captureLlmMessages(): boolean {
+  return process.env.OTEL_CAPTURE_LLM_MESSAGES === "true";
+}
+
+const scalarParameters = (value: unknown): Array<[string, string]> => {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return [];
+  }
+  const out: Array<[string, string]> = [];
+  for (const [key, v] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
+      out.push([key, truncatePayload(redactSecrets(String(v)), 1024)]);
+    }
+  }
+  return out;
+};
+
+export async function initTelemetry(logger?: Logger, options: { exporter?: SpanExporter } = {}): Promise<TelemetryService | null> {
   const tracesEndpoint = process.env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT || process.env.OTEL_EXPORTER_OTLP_ENDPOINT;
-  if (!tracesEndpoint) {
+  if (!tracesEndpoint && !options.exporter) {
     return null;
   }
 
@@ -206,7 +210,7 @@ export async function initTelemetry(logger?: Logger): Promise<TelemetryService |
     ]);
 
     const { trace, context, SpanStatusCode } = api;
-    const { NodeTracerProvider, BatchSpanProcessor } = sdkTrace;
+    const { NodeTracerProvider, BatchSpanProcessor, SimpleSpanProcessor } = sdkTrace;
     const { resourceFromAttributes } = resources;
     const { OTLPTraceExporter } = exporterProto;
     const { ATTR_SERVICE_NAME } = semconv;
@@ -218,18 +222,22 @@ export async function initTelemetry(logger?: Logger): Promise<TelemetryService |
       headers["Authorization"] = `Bearer ${apiKey}`;
     }
 
-    const exporter = new OTLPTraceExporter({
-      url: tracesEndpoint,
-      headers,
-      timeoutMillis: 1000
-    });
-
-    const batchProcessor = new BatchSpanProcessor(exporter, {
-      maxQueueSize: 512,
-      maxExportBatchSize: 64,
-      scheduledDelayMillis: 2000,
-      exportTimeoutMillis: 1000
-    });
+    // A turn's trace carries whole messages: the export gets a few seconds, in the background (a turn never waits for it).
+    const spanProcessor = options.exporter
+      ? new SimpleSpanProcessor(options.exporter)
+      : new BatchSpanProcessor(
+          new OTLPTraceExporter({
+            url: tracesEndpoint,
+            headers,
+            timeoutMillis: 5000
+          }),
+          {
+            maxQueueSize: 512,
+            maxExportBatchSize: 32,
+            scheduledDelayMillis: 2000,
+            exportTimeoutMillis: 5000
+          }
+        );
 
     const resource = resourceFromAttributes({
       [ATTR_SERVICE_NAME]: serviceName,
@@ -238,91 +246,166 @@ export async function initTelemetry(logger?: Logger): Promise<TelemetryService |
 
     const provider = new NodeTracerProvider({
       resource,
-      spanProcessors: [batchProcessor],
+      spanProcessors: [spanProcessor],
+      // Every recorded field is bounded by the adapter (truncatePayload); the SDK's own limits only stop a runaway.
       spanLimits: {
-        attributeValueLengthLimit: 8192
+        attributeValueLengthLimit: 1048576,
+        attributeCountLimit: 8192
       }
     });
 
-    provider.register();
-    const tracer = trace.getTracer("agy-agent-acp", getPackageVersion());
+    if (!options.exporter) {
+      provider.register();
+    }
+    const adapterVersion = getPackageVersion();
+    const tracer = provider.getTracer("agy-agent-acp", adapterVersion);
 
   return {
-    startTurnSpan(sessionId: string, promptText: string, modelName?: string, nostrMeta?: NostrMetadata): TurnSpanHandle {
-      const sanitizedPrompt = truncatePayload(redactSecrets(promptText));
+    startTurnSpan(
+      sessionId: string,
+      promptText: string,
+      modelName?: string,
+      nostrMeta?: NostrMetadata,
+      traceInit?: TurnTraceInit
+    ): TurnSpanHandle {
+      const limits = traceLimits();
+      const capture = captureLlmMessages();
+      const userText = traceInit?.userText ?? promptText;
+      const sanitizedPrompt = truncatePayload(redactSecrets(userText), limits.valueChars);
       const resolvedSessionId = nostrMeta?.threadRootId || sessionId;
+      const community = process.env.AGENT_COMMUNITY;
+      const agentId = process.env.AGENT_ID;
+      const agentName = community && agentId ? `${community}-${agentId}` : agentId || serviceName;
+      const resolvedModel = modelName || process.env.AGY_MODEL || "";
+      const startedAtMs = Date.now();
       const rootSpan = tracer.startSpan("agent_turn", {
+        startTime: startedAtMs,
         attributes: {
           "openinference.span.kind": "AGENT",
           "session.id": resolvedSessionId,
           "input.value": sanitizedPrompt,
           "input.mime_type": "text/plain",
-          ...(nostrMeta?.threadRootId ? { "nostr.thread_id": nostrMeta.threadRootId } : {}),
-          ...(nostrMeta?.eventId ? { "nostr.event_id": nostrMeta.eventId } : {}),
-          ...(nostrMeta?.channelId ? { "nostr.channel_id": nostrMeta.channelId } : {}),
-          ...(nostrMeta?.channelName ? { "nostr.channel_name": nostrMeta.channelName } : {}),
-          ...(nostrMeta?.replyToId ? { "nostr.reply_to": nostrMeta.replyToId } : {}),
-          ...(nostrMeta?.senderPubkey ? { "nostr.sender_pubkey": nostrMeta.senderPubkey } : {}),
-          ...(process.env.AGENT_ID ? { "agent.id": process.env.AGENT_ID } : {}),
-          ...(process.env.AGENT_COMMUNITY ? { "agent.community": process.env.AGENT_COMMUNITY } : {}),
+          "agent.name": agentName,
+          "tag.tags": ["buzz", ...(nostrMeta?.channelName ? [nostrMeta.channelName] : [])],
+          "metadata.adapter_version": adapterVersion,
+          "metadata.agent": agentName,
+          ...(traceInit?.acpSessionId ? { "metadata.acp_session_id": traceInit.acpSessionId } : {}),
+          ...(resolvedModel ? { "metadata.model": resolvedModel } : {}),
+          ...(community ? { "metadata.project": community } : {}),
+          ...(nostrMeta?.threadRootId
+            ? { "nostr.thread_id": nostrMeta.threadRootId, "nostr.thread_root_id": nostrMeta.threadRootId,
+                "metadata.thread_root_id": nostrMeta.threadRootId }
+            : {}),
+          ...(nostrMeta?.eventId ? { "nostr.event_id": nostrMeta.eventId, "metadata.event_id": nostrMeta.eventId } : {}),
+          ...(nostrMeta?.channelId ? { "nostr.channel_id": nostrMeta.channelId, "metadata.channel_id": nostrMeta.channelId } : {}),
+          ...(nostrMeta?.channelName
+            ? { "nostr.channel_name": nostrMeta.channelName, "metadata.channel_name": nostrMeta.channelName }
+            : {}),
+          ...(nostrMeta?.replyToId
+            ? { "nostr.reply_to": nostrMeta.replyToId, "nostr.reply_to_id": nostrMeta.replyToId,
+                "metadata.reply_to_id": nostrMeta.replyToId }
+            : {}),
+          ...(nostrMeta?.senderName ? { "nostr.sender_name": nostrMeta.senderName, "metadata.sender_name": nostrMeta.senderName } : {}),
+          ...(nostrMeta?.senderPubkey ? { "nostr.sender_pubkey": nostrMeta.senderPubkey, "user.id": nostrMeta.senderPubkey } : {}),
+          ...(agentId ? { "agent.id": agentId } : {}),
+          ...(community ? { "agent.community": community } : {}),
         }
       });
 
       // Context with rootSpan active for children
       const rootContext = trace.setSpan(context.active(), rootSpan);
-
-      // Child LLM span for Arize Phoenix token count and cost attribution
-      const resolvedModel = modelName || process.env.AGY_MODEL || "gemini-3.8-flash-high";
-      const llmSpan = tracer.startSpan(`llm:${resolvedModel}`, {
-        attributes: {
-          "openinference.span.kind": "LLM",
-          "session.id": resolvedSessionId,
-          "llm.model_name": resolvedModel,
-          "llm.provider": "google",
-          "input.value": sanitizedPrompt,
-          "input.mime_type": "text/plain"
-        }
-      }, rootContext);
+      const callPrefix = `call_${rootSpan.spanContext().traceId.slice(0, 8)}`;
 
       const activeToolSpans = new Map<number, Span>();
+      const toolRecords = new Map<number, ToolRecord>();
+      const modelCalls: ModelCallRecord[] = [];
+      let lastUsage: AgyUsage | undefined;
+
+      const closeTool = (stepIndex: number, endedAtMs: number, cancelled: boolean): void => {
+        const toolSpan = activeToolSpans.get(stepIndex);
+        if (!toolSpan) {
+          return;
+        }
+        if (cancelled) {
+          toolSpan.setAttribute("agy.stop_reason", "cancelled");
+        } else {
+          toolSpan.setStatus({ code: SpanStatusCode.ERROR, message: "Turn ended before tool completed" });
+          toolSpan.setAttribute("tool.is_error", true);
+        }
+        toolSpan.end(endedAtMs);
+        activeToolSpans.delete(stepIndex);
+      };
 
       return {
-        startToolSpan(stepIndex: number, toolName: string, toolParams: unknown): void {
-          if (activeToolSpans.has(stepIndex)) {
+        startToolSpan(stepIndex: number, toolName: string, toolParams: unknown, toolStartedAtMs: number = Date.now()): void {
+          if (toolRecords.has(stepIndex)) {
             return; // Deduplicate
           }
-          const sanitizedParams = truncatePayload(redactSecrets(toolParams));
-          const toolSpan = tracer.startSpan(`tool:${toolName}`, {
+          const described = describeTool(toolName, toolParams);
+          const args = described.mcpTool ? mcpArguments(toolParams) : toolParams;
+          const sanitizedParams = truncatePayload(redactSecrets(toJson(args) || "{}"), limits.valueChars);
+          const callId = `${callPrefix}_${stepIndex}`;
+          const toolSpan = tracer.startSpan(`tool:${described.displayName}`, {
+            startTime: toolStartedAtMs,
             attributes: {
               "openinference.span.kind": "TOOL",
               "session.id": resolvedSessionId,
-              "tool.name": toolName,
+              "tool.name": described.displayName,
+              "tool.call_id": callId,
               "input.value": sanitizedParams,
               "input.mime_type": "application/json",
-              ...(process.env.AGENT_ID ? { "agent.id": process.env.AGENT_ID } : {}),
+              ...(described.mcpTool
+                ? { "agy.tool.name": toolName, "tool.mcp.server": described.mcpServer ?? "", "tool.mcp.tool": described.mcpTool }
+                : {}),
+              ...(agentId ? { "agent.id": agentId } : {}),
+              ...Object.fromEntries(scalarParameters(args).map(([key, value]) => [`tool.parameters.${key}`, value])),
             }
           }, rootContext);
 
           activeToolSpans.set(stepIndex, toolSpan);
+          toolRecords.set(stepIndex, {
+            stepIndex,
+            agyName: toolName,
+            displayName: described.displayName,
+            ...(described.mcpTool ? { mcpTool: described.mcpTool } : {}),
+            callId,
+            params: toolParams,
+            startedAtMs: toolStartedAtMs,
+            outputCaptured: toolOutputCaptured(
+              process.env.OTEL_CAPTURE_TOOL_OUTPUT,
+              [toolName, described.displayName, ...(described.mcpTool ? [described.mcpTool] : [])]
+            ),
+          });
         },
 
-        endToolSpan(stepIndex: number, _toolName: string, output?: string, error?: { type?: string; message?: string }): void {
+        endToolSpan(
+          stepIndex: number,
+          _toolName: string,
+          output?: string,
+          error?: { type?: string; message?: string },
+          toolEndedAtMs: number = Date.now()
+        ): void {
           const toolSpan = activeToolSpans.get(stepIndex);
-          if (!toolSpan) {
+          const record = toolRecords.get(stepIndex);
+          if (!toolSpan || !record) {
             rootSpan.addEvent("unmapped_tool_result", {
               "step.index": stepIndex,
               "tool.name": _toolName,
             });
             return;
           }
+          record.output = output;
+          record.error = error;
+          record.endedAtMs = toolEndedAtMs;
 
+          toolSpan.setAttribute("tool.is_error", Boolean(error));
           if (error) {
             toolSpan.setStatus({
               code: SpanStatusCode.ERROR,
               message: error.message || error.type || "Tool execution error"
             });
             if (error.message) {
-              toolSpan.setAttribute("tool.error", truncatePayload(redactSecrets(error.message)));
+              toolSpan.setAttribute("tool.error", truncatePayload(redactSecrets(error.message), limits.valueChars));
             }
           } else {
             toolSpan.setStatus({ code: SpanStatusCode.OK });
@@ -330,66 +413,162 @@ export async function initTelemetry(logger?: Logger): Promise<TelemetryService |
 
           if (output !== undefined) {
             toolSpan.setAttribute("tool.output_bytes", Buffer.byteLength(output, "utf8"));
-            if (process.env.OTEL_CAPTURE_TOOL_OUTPUT === "true") {
-              toolSpan.setAttribute("output.value", truncatePayload(redactSecrets(output)));
+            if (record.outputCaptured) {
+              toolSpan.setAttribute("output.value", truncatePayload(redactSecrets(output), limits.valueChars));
               toolSpan.setAttribute("output.mime_type", "text/plain");
             }
           }
 
-          toolSpan.end();
+          toolSpan.end(toolEndedAtMs);
           activeToolSpans.delete(stepIndex);
         },
 
-        recordUsage(usage: AgyUsage): void {
-          const promptTokens = (usage.input_tokens || 0) + (usage.cache_read_tokens || 0);
-          const completionTokens = (usage.output_tokens || 0) + (usage.thinking_tokens || 0);
-          const totalTokens = promptTokens + completionTokens;
-
-          llmSpan.setAttribute("llm.token_count.prompt", promptTokens);
-          llmSpan.setAttribute("llm.token_count.completion", completionTokens);
-          llmSpan.setAttribute("llm.token_count.total", totalTokens);
-
-          if (usage.total_tokens !== undefined) {
-            llmSpan.setAttribute("agy.usage.raw_total_tokens", usage.total_tokens);
-          }
-          if (usage.cache_read_tokens) {
-            llmSpan.setAttribute("llm.token_count.prompt_details.cache_read", usage.cache_read_tokens);
-          }
-          if (usage.thinking_tokens) {
-            llmSpan.setAttribute("llm.token_count.completion_details.reasoning", usage.thinking_tokens);
-          }
+        recordModelCall(call: ModelCallEvent): void {
+          modelCalls.push(call);
         },
 
-        end(status: "OK" | "ERROR" | "CANCELLED", outputValue?: string, failureKind?: string, errorMessage?: string): void {
+        recordUsage(usage: AgyUsage): void {
+          lastUsage = usage;
+        },
+
+        end(
+          status: "OK" | "ERROR" | "CANCELLED",
+          outputValue?: string,
+          failureKind?: string,
+          errorMessage?: string,
+          details?: TurnEndDetails
+        ): TraceMessage[] {
           const cancelled = status === "CANCELLED";
+          const endedAtMs = Date.now();
           // Close any lingering tool spans
-          for (const [idx, toolSpan] of activeToolSpans.entries()) {
-            if (cancelled) {
-              toolSpan.setAttribute("agy.stop_reason", "cancelled");
-            } else {
-              toolSpan.setStatus({ code: SpanStatusCode.ERROR, message: "Turn ended before tool completed" });
+          for (const idx of [...activeToolSpans.keys()]) {
+            closeTool(idx, endedAtMs, cancelled);
+          }
+
+          const sanitizedOutput = outputValue ? truncatePayload(redactSecrets(outputValue), limits.valueChars) : "";
+          // Everything a message holds is redacted here, once per turn: the conversation the agent passes in is raw.
+          const base: TraceMessage[] = (traceInit?.messages ?? [{ role: "user" as const, content: userText }]).map((m) =>
+            m.content === undefined ? m : { ...m, content: redactSecrets(m.content) }
+          );
+          const planner = details?.planner;
+          const turnModel = details?.model || resolvedModel;
+
+          // One LLM span per model call, with the start and end agy reported, and the messages that call received.
+          const groups = groupCalls(modelCalls, [...toolRecords.values()]);
+          const built = buildTurn(base, groups);
+          let prompt = 0;
+          let completion = 0;
+          const makeLlmSpan = (
+            index: number,
+            record: { stepIndex?: number; startMs: number; endMs: number },
+            usage: AgyUsage | undefined,
+            input: TraceMessage[],
+            answer: TraceMessage | undefined,
+            thinking: string | undefined,
+            model: string,
+            wholeTurn = false
+          ): void => {
+            const llmSpan = tracer.startSpan(`llm:${model}`, {
+              startTime: record.startMs,
+              attributes: {
+                "openinference.span.kind": "LLM",
+                "session.id": resolvedSessionId,
+                "llm.model_name": model,
+                "llm.provider": "google",
+                "llm.system": "vertexai",
+                "llm.invocation_parameters": JSON.stringify({ model }),
+                "agy.llm_call.index": index + 1,
+                ...(record.stepIndex !== undefined ? { "agy.step_index": record.stepIndex } : {}),
+              }
+            }, rootContext);
+            if (usage) {
+              const promptTokens = (usage.input_tokens || 0) + (usage.cache_read_tokens || 0);
+              // agy's output_tokens already hold the reasoning tokens (its total is input + output).
+              const completionTokens = usage.output_tokens || 0;
+              prompt += promptTokens;
+              completion += completionTokens;
+              llmSpan.setAttribute("llm.token_count.prompt", promptTokens);
+              llmSpan.setAttribute("llm.token_count.completion", completionTokens);
+              llmSpan.setAttribute("llm.token_count.total", promptTokens + completionTokens);
+              if (usage.total_tokens !== undefined) {
+                llmSpan.setAttribute("agy.usage.raw_total_tokens", usage.total_tokens);
+              }
+              llmSpan.setAttribute("llm.token_count.prompt_details.cache_read", usage.cache_read_tokens || 0);
+              if (usage.thinking_tokens) {
+                llmSpan.setAttribute("llm.token_count.completion_details.reasoning", usage.thinking_tokens);
+              }
             }
-            toolSpan.end();
-            activeToolSpans.delete(idx);
+            if (capture) {
+              const bounded = boundMessages(input, limits.maxMessages);
+              llmSpan.setAttributes({
+                "agy.messages.reconstructed": true,
+                "agy.input_messages.count": input.length,
+                ...(bounded.omitted > 0 ? { "agy.input_messages.omitted": bounded.omitted } : {}),
+                ...messageAttributes("llm.input_messages", bounded.kept, limits.valueChars),
+                "input.value": renderMessages(bounded.kept, limits.valueChars),
+                "input.mime_type": "text/plain",
+              });
+              if (answer) {
+                llmSpan.setAttributes({
+                  ...messageAttributes("llm.output_messages", [answer], limits.valueChars),
+                  "output.value": truncatePayload(renderAnswer(answer), limits.valueChars),
+                  "output.mime_type": "text/plain",
+                });
+              }
+              if (thinking) {
+                llmSpan.setAttribute("agy.thinking", truncatePayload(redactSecrets(thinking), limits.valueChars));
+              }
+            }
+            // A call that finished is OK whatever happened to the turn after it; the one span of a turn that reported no
+            // call stands for the turn, and shares its status (a cancel leaves it unset).
+            if (!wholeTurn) {
+              llmSpan.setStatus({ code: SpanStatusCode.OK });
+            } else if (status === "ERROR") {
+              llmSpan.setStatus({ code: SpanStatusCode.ERROR, message: errorMessage || "LLM turn error" });
+            } else if (cancelled) {
+              llmSpan.setAttribute("agy.stop_reason", "cancelled");
+            } else {
+              llmSpan.setStatus({ code: SpanStatusCode.OK });
+            }
+            llmSpan.end(record.endMs);
+          };
+
+          built.calls.forEach((group, i) => {
+            const call = group.call as ModelCallRecord;
+            const previous = built.calls[i - 1];
+            // reasoning is dropped after a tool whose output the trace withholds: it may describe what that tool returned
+            const afterWithheld = previous?.tools.some((t) => !t.outputCaptured) ?? false;
+            const detail = planner?.get(call.stepIndex);
+            const duration = Math.round((call.durationSeconds ?? 0) * 1000);
+            const startMs = Math.max(startedAtMs, call.endedAtMs - duration);
+            makeLlmSpan(
+              i,
+              { stepIndex: call.stepIndex, startMs, endMs: Math.max(startMs, call.endedAtMs) },
+              call.usage,
+              built.inputs[i],
+              built.outputs[i],
+              afterWithheld ? undefined : detail?.thinking,
+              detail?.model || turnModel || "agy"
+            );
+          });
+          let produced = built.produced;
+          if (built.calls.length === 0 && (lastUsage || sanitizedOutput)) {
+            // agy reported no model-call step (an older agy, or a run that ended at once): one span for the whole turn
+            const answer: TraceMessage | undefined = outputValue ? { role: "assistant", content: redactSecrets(outputValue) } : undefined;
+            makeLlmSpan(0, { startMs: startedAtMs, endMs: endedAtMs }, lastUsage, base, answer, undefined, turnModel || "agy", true);
+            produced = answer ? [answer] : [];
           }
 
-          const sanitizedOutput = outputValue ? truncatePayload(redactSecrets(outputValue)) : "";
-
-          // End LLM span
-          if (sanitizedOutput) {
-            llmSpan.setAttribute("output.value", sanitizedOutput);
-            llmSpan.setAttribute("output.mime_type", "text/plain");
+          const reportedModel = details?.model || [...(planner?.values() ?? [])].find((d) => d.model)?.model || resolvedModel;
+          if (reportedModel) {
+            rootSpan.setAttribute("metadata.model", reportedModel);
           }
-          if (status === "ERROR") {
-            llmSpan.setStatus({ code: SpanStatusCode.ERROR, message: errorMessage || "LLM turn error" });
-          } else if (cancelled) {
-            llmSpan.setAttribute("agy.stop_reason", "cancelled");
-          } else {
-            llmSpan.setStatus({ code: SpanStatusCode.OK });
-          }
-          llmSpan.end();
-
-          // End Root Agent span
+          rootSpan.setAttributes({
+            "agy.llm_calls": built.calls.length || (lastUsage || sanitizedOutput ? 1 : 0),
+            "agy.turn.token_count.prompt": prompt,
+            "agy.turn.token_count.completion": completion,
+            "agy.turn.token_count.total": prompt + completion,
+          });
           if (sanitizedOutput) {
             rootSpan.setAttribute("output.value", sanitizedOutput);
             rootSpan.setAttribute("output.mime_type", "text/plain");
@@ -405,7 +584,8 @@ export async function initTelemetry(logger?: Logger): Promise<TelemetryService |
           } else {
             rootSpan.setStatus({ code: SpanStatusCode.OK });
           }
-          rootSpan.end();
+          rootSpan.end(endedAtMs);
+          return produced;
         }
       };
     },

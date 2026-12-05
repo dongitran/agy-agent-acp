@@ -19,7 +19,7 @@ const step = (step_index: number, state: string, extra: Record<string, unknown> 
 describe("tool span wiring between AgyProcess and AgyAcpAgent", () => {
   it("opens and closes every tool span under its own step index", async () => {
     const agent = new AgyAcpAgent({ notify: vi.fn() } as unknown as AgentContext);
-    const turnHandle = { startToolSpan: vi.fn(), endToolSpan: vi.fn(), recordUsage: vi.fn(), end: vi.fn() };
+    const turnHandle = { startToolSpan: vi.fn(), endToolSpan: vi.fn(), recordModelCall: vi.fn(), recordUsage: vi.fn(), end: vi.fn() };
     (agent as any).telemetry = { startTurnSpan: () => turnHandle, backgroundFlush: vi.fn(), shutdown: vi.fn() };
     const { sessionId } = await agent.newSession({ cwd: "/workspace" });
     const proc = (agent as any).sessions.get(sessionId).process;
@@ -40,12 +40,12 @@ describe("tool span wiring between AgyProcess and AgyAcpAgent", () => {
       [4, "out-4"],
       [6, "out-6"],
     ]);
-    expect(turnHandle.end).toHaveBeenCalledWith("OK", "");
+    expect(turnHandle.end).toHaveBeenCalledWith("OK", "", undefined, undefined, expect.anything());
   });
 
   it("handles fast tools that emit DONE directly without preceding ACTIVE", async () => {
     const agent = new AgyAcpAgent({ notify: vi.fn() } as unknown as AgentContext);
-    const turnHandle = { startToolSpan: vi.fn(), endToolSpan: vi.fn(), recordUsage: vi.fn(), end: vi.fn() };
+    const turnHandle = { startToolSpan: vi.fn(), endToolSpan: vi.fn(), recordModelCall: vi.fn(), recordUsage: vi.fn(), end: vi.fn() };
     (agent as any).telemetry = { startTurnSpan: () => turnHandle, backgroundFlush: vi.fn(), shutdown: vi.fn() };
     const { sessionId } = await agent.newSession({ cwd: "/workspace" });
     const proc = (agent as any).sessions.get(sessionId).process;
@@ -58,13 +58,13 @@ describe("tool span wiring between AgyProcess and AgyAcpAgent", () => {
 
     await agent.prompt({ sessionId, prompt: [{ type: "text", text: "fast tool test" }] });
 
-    expect(turnHandle.startToolSpan).toHaveBeenCalledWith(10, "run_command", { CommandLine: "cmd-10" });
-    expect(turnHandle.endToolSpan).toHaveBeenCalledWith(10, "run_command", "fast-out", undefined);
+    expect(turnHandle.startToolSpan).toHaveBeenCalledWith(10, "run_command", { CommandLine: "cmd-10" }, expect.any(Number));
+    expect(turnHandle.endToolSpan).toHaveBeenCalledWith(10, "run_command", "fast-out", undefined, expect.any(Number));
   });
 
   it("records error when tool fails with ERROR state", async () => {
     const agent = new AgyAcpAgent({ notify: vi.fn() } as unknown as AgentContext);
-    const turnHandle = { startToolSpan: vi.fn(), endToolSpan: vi.fn(), recordUsage: vi.fn(), end: vi.fn() };
+    const turnHandle = { startToolSpan: vi.fn(), endToolSpan: vi.fn(), recordModelCall: vi.fn(), recordUsage: vi.fn(), end: vi.fn() };
     (agent as any).telemetry = { startTurnSpan: () => turnHandle, backgroundFlush: vi.fn(), shutdown: vi.fn() };
     const { sessionId } = await agent.newSession({ cwd: "/workspace" });
     const proc = (agent as any).sessions.get(sessionId).process;
@@ -77,13 +77,13 @@ describe("tool span wiring between AgyProcess and AgyAcpAgent", () => {
 
     await agent.prompt({ sessionId, prompt: [{ type: "text", text: "error test" }] });
 
-    expect(turnHandle.startToolSpan).toHaveBeenCalledWith(2, "run_command", { CommandLine: "cmd-2" });
-    expect(turnHandle.endToolSpan).toHaveBeenCalledWith(2, "run_command", undefined, { message: "Command timed out" });
+    expect(turnHandle.startToolSpan).toHaveBeenCalledWith(2, "run_command", { CommandLine: "cmd-2" }, expect.any(Number));
+    expect(turnHandle.endToolSpan).toHaveBeenCalledWith(2, "run_command", undefined, { message: "Command timed out" }, expect.any(Number));
   });
 
   it("records CANCELLED on turn span when turn is cancelled", async () => {
     const agent = new AgyAcpAgent({ notify: vi.fn() } as unknown as AgentContext);
-    const turnHandle = { startToolSpan: vi.fn(), endToolSpan: vi.fn(), recordUsage: vi.fn(), end: vi.fn() };
+    const turnHandle = { startToolSpan: vi.fn(), endToolSpan: vi.fn(), recordModelCall: vi.fn(), recordUsage: vi.fn(), end: vi.fn() };
     (agent as any).telemetry = { startTurnSpan: () => turnHandle, backgroundFlush: vi.fn(), shutdown: vi.fn() };
     const { sessionId } = await agent.newSession({ cwd: "/workspace" });
     const proc = (agent as any).sessions.get(sessionId).process;
@@ -94,7 +94,7 @@ describe("tool span wiring between AgyProcess and AgyAcpAgent", () => {
     const stopReason = await agent.prompt({ sessionId, prompt: [{ type: "text", text: "cancel test" }] });
 
     expect(stopReason.stopReason).toBe("cancelled");
-    expect(turnHandle.end).toHaveBeenCalledWith("CANCELLED", "");
+    expect(turnHandle.end).toHaveBeenCalledWith("CANCELLED", "", undefined, undefined, expect.anything());
   });
 
   it("guarantees fail-open behavior in initTelemetry when endpoint is missing", async () => {

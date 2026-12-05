@@ -14,6 +14,7 @@ export interface AgyEvent {
   event: string;
   conversation_id?: string;
   init?: {
+    model?: string;
     cwd?: string;
     tools?: string[];
     permission_mode?: string;
@@ -52,12 +53,26 @@ export interface ToolCallEvent {
   stepIndex: number;
   toolName: string;
   parameters?: Record<string, unknown>;
+  /** When the tool started: agy's ACTIVE step arrived, or (a tool agy reports only as done) its end less its duration. */
+  startedAtMs: number;
+}
+
+/** A call of the model that finished: an `agent_response` step, which carries the call's usage and duration. */
+export interface ModelCallEvent {
+  stepIndex: number;
+  /** When agy reported the call done. */
+  endedAtMs: number;
+  durationSeconds?: number;
+  usage?: AgyUsage;
+  /** The text the call produced; empty for a call that only asked for tools. */
+  text: string;
 }
 
 export interface ToolResultEvent {
   stepIndex: number;
   toolName: string;
   durationSeconds?: number;
+  endedAtMs: number;
   output?: string;
   error?: {
     type?: string;
@@ -72,6 +87,7 @@ export interface TurnCallbacks {
   onToolCall?: ToolCallCallback;
   onToolResult?: (event: ToolResultEvent) => Promise<void> | void;
   onUsage?: (usage: AgyUsage) => Promise<void> | void;
+  onModelCall?: (event: ModelCallEvent) => Promise<void> | void;
 }
 
 /** How an agy run failed: a sign-in that did not finish, an ERROR result, or an agy that died before it answered. */
@@ -122,6 +138,7 @@ export class AgyProcess {
   private cwd: string;
   private logger?: Logger;
   private conversationId?: string;
+  private model?: string;
   private currentTurnResolve: ((stopReason: string) => void) | null = null;
   private currentTurnReject: ((err: Error) => void) | null = null;
   private currentTurnCallbacks: TurnCallbacks | null = null;
@@ -132,6 +149,10 @@ export class AgyProcess {
   private activeToolSteps = new Set<number>();
   /** Tool steps whose DONE or ERROR this turn already handled: agy may repeat it. */
   private completedToolSteps = new Set<number>();
+  /** The text each model call of this turn has streamed so far, by step index. */
+  private stepText = new Map<number, string>();
+  /** Model calls whose DONE this turn already reported. */
+  private completedModelSteps = new Set<number>();
   /** Sequential queue for lifecycle-altering lines (tool, result, init) to prevent microtask races. */
   private lineQueue: Promise<void> = Promise.resolve();
   private pendingLines = 0;
@@ -142,6 +163,21 @@ export class AgyProcess {
    */
   public async drainQueue(): Promise<void> {
     await this.lineQueue;
+  }
+
+  /** The id of agy's conversation (its `init` event), whose transcript holds what the stream leaves out. */
+  public getConversationId(): string | undefined {
+    return this.conversationId;
+  }
+
+  /** The step indices of the model calls this turn has finished, for reading their details from agy's transcript. */
+  public getTurnModelSteps(): number[] {
+    return [...this.completedModelSteps];
+  }
+
+  /** The model agy reported in its `init` event. */
+  public getModel(): string | undefined {
+    return this.model;
   }
 
   constructor(cwd: string, logger?: Logger) {
@@ -289,12 +325,15 @@ export class AgyProcess {
 
     if (event.event === "init") {
       this.conversationId = event.conversation_id;
+      this.model = typeof event.init?.model === "string" ? event.init.model : this.model;
       this.logger?.log(`[AgyProcess] Init event: conversation_id=${this.conversationId}`);
     } else if (event.event === "step_update" && event.step_update) {
       const step = event.step_update;
       this.hasOutputThisTurn = true;
       if (step.step_type === "agent_response" && step.text_delta) {
         this.hasEmittedTextThisTurn = true;
+        const stepIndex = step.step_index ?? 0;
+        this.stepText.set(stepIndex, (this.stepText.get(stepIndex) ?? "") + step.text_delta);
         if (this.currentTurnCallbacks?.onTextDelta) {
           await this.currentTurnCallbacks.onTextDelta(step.text_delta);
         }
@@ -313,6 +352,7 @@ export class AgyProcess {
               stepIndex,
               toolName,
               parameters: step.tool_info?.parameters,
+              startedAtMs: Date.now(),
             })
           ).catch((err) => this.logger?.error(`[AgyProcess] Error in onToolCall for step ${stepIndex}:`, err));
         } else if (isDone && this.completedToolSteps.has(stepIndex)) {
@@ -326,6 +366,7 @@ export class AgyProcess {
                 stepIndex,
                 toolName,
                 parameters: step.tool_info?.parameters,
+                startedAtMs: Date.now() - Math.round((step.duration_seconds ?? 0) * 1000),
               })
             ).catch((err) => this.logger?.error(`[AgyProcess] Error in fast-tool onToolCall for step ${stepIndex}:`, err));
           }
@@ -337,10 +378,31 @@ export class AgyProcess {
                 stepIndex,
                 toolName,
                 durationSeconds: step.duration_seconds,
+                endedAtMs: Date.now(),
                 output: step.tool_info?.output,
                 error: step.tool_info?.error,
               })
             ).catch((err) => this.logger?.error(`[AgyProcess] Error in onToolResult for step ${stepIndex}:`, err));
+          }
+        }
+      }
+
+      if (step.step_type === "agent_response" && step.state === "DONE") {
+        const stepIndex = step.step_index ?? 0;
+        if (!this.completedModelSteps.has(stepIndex)) {
+          this.completedModelSteps.add(stepIndex);
+          const text = this.stepText.get(stepIndex) ?? "";
+          this.stepText.delete(stepIndex);
+          if (this.currentTurnCallbacks?.onModelCall) {
+            await withTimeout(
+              this.currentTurnCallbacks.onModelCall({
+                stepIndex,
+                endedAtMs: Date.now(),
+                durationSeconds: step.duration_seconds,
+                usage: step.usage,
+                text,
+              })
+            ).catch((err) => this.logger?.error(`[AgyProcess] Error in onModelCall for step ${stepIndex}:`, err));
           }
         }
       }
@@ -397,6 +459,8 @@ export class AgyProcess {
     this.hasOutputThisTurn = false;
     this.activeToolSteps.clear();
     this.completedToolSteps.clear();
+    this.stepText.clear();
+    this.completedModelSteps.clear();
     this.start();
 
     if (!this.child || !this.child.stdin) {

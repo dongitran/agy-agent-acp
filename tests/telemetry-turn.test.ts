@@ -40,7 +40,8 @@ describe("AgyProcess Stateful Tool Tracking", () => {
     expect(onToolCall).toHaveBeenCalledWith({
       stepIndex: 2,
       toolName: "run_command",
-      parameters: { CommandLine: "echo 42" }
+      parameters: { CommandLine: "echo 42" },
+      startedAtMs: expect.any(Number)
     });
     expect(onToolResult).not.toHaveBeenCalled();
 
@@ -70,6 +71,7 @@ describe("AgyProcess Stateful Tool Tracking", () => {
       stepIndex: 2,
       toolName: "run_command",
       durationSeconds: 0.05,
+      endedAtMs: expect.any(Number),
       output: "42\n",
       error: undefined
     });
@@ -103,6 +105,7 @@ describe("AgyAcpAgent Telemetry Lifecycle", () => {
     const mockTurnHandle = {
       startToolSpan: vi.fn(),
       endToolSpan: vi.fn(),
+      recordModelCall: vi.fn(),
       recordUsage: vi.fn(),
       end: vi.fn(),
     };
@@ -122,11 +125,13 @@ describe("AgyAcpAgent Telemetry Lifecycle", () => {
         stepIndex: 1,
         toolName: "run_command",
         parameters: { CommandLine: "ls" },
+        startedAtMs: 1000,
       });
       await callbacks.onToolResult({
         stepIndex: 1,
         toolName: "run_command",
         output: "file.txt\n",
+        endedAtMs: 2000,
       });
       await callbacks.onUsage({ input_tokens: 10, output_tokens: 5 });
       await callbacks.onTextDelta("All done!");
@@ -139,11 +144,11 @@ describe("AgyAcpAgent Telemetry Lifecycle", () => {
     });
 
     expect(res.stopReason).toBe("end_turn");
-    expect(mockTelemetry.startTurnSpan).toHaveBeenCalledWith(sessionId, "List files", undefined, expect.any(Object));
-    expect(mockTurnHandle.startToolSpan).toHaveBeenCalledWith(1, "run_command", { CommandLine: "ls" });
-    expect(mockTurnHandle.endToolSpan).toHaveBeenCalledWith(1, "run_command", "file.txt\n", undefined);
+    expect(mockTelemetry.startTurnSpan).toHaveBeenCalledWith(sessionId, expect.stringContaining("List files"), undefined, expect.any(Object), expect.objectContaining({ userText: "List files", acpSessionId: sessionId }));
+    expect(mockTurnHandle.startToolSpan).toHaveBeenCalledWith(1, "run_command", { CommandLine: "ls" }, 1000);
+    expect(mockTurnHandle.endToolSpan).toHaveBeenCalledWith(1, "run_command", "file.txt\n", undefined, 2000);
     expect(mockTurnHandle.recordUsage).toHaveBeenCalledWith({ input_tokens: 10, output_tokens: 5 });
-    expect(mockTurnHandle.end).toHaveBeenCalledWith("OK", "All done!");
+    expect(mockTurnHandle.end).toHaveBeenCalledWith("OK", "All done!", undefined, undefined, expect.anything());
     expect(mockTelemetry.backgroundFlush).toHaveBeenCalledWith(1000);
   });
 });
