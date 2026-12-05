@@ -18,9 +18,11 @@ import {
 } from "@agentclientprotocol/sdk";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
-import { AgyProcess, AgyRunError, ToolCallEvent, ToolResultEvent } from "./agy-process.js";
+import { AgyProcess, AgyRunError, ModelCallEvent, ToolCallEvent, ToolResultEvent } from "./agy-process.js";
 import { getPackageVersion, Logger, nodeToWebReadable, nodeToWebWritable, sleep } from "./utils.js";
-import { initTelemetry, parseNostrContext, TelemetryEngine } from "./telemetry.js";
+import { captureLlmMessages, initTelemetry, parseNostrContext, TelemetryEngine, TurnEndDetails } from "./telemetry.js";
+import { readPlannerDetails } from "./transcript.js";
+import type { TraceMessage } from "./trace-messages.js";
 import { initMetrics, MetricsService, RunRecord } from "./metrics.js";
 import type { AgyUsage } from "./agy-process.js";
 
@@ -32,7 +34,15 @@ interface SessionData {
   systemPrompt?: string;
   /** Set by cancel(); a prompt waiting to retry a sign-in stops instead. */
   cancelRequested: boolean;
+  /**
+   * What the session's agy holds in its conversation, as far as a trace needs it: system instructions, user messages,
+   * answers and tool results of the earlier turns. Cleared whenever that agy is replaced (it remembers nothing then).
+   */
+  history: TraceMessage[];
 }
+
+/** Messages kept per session for the traces' inputs (the first one, the system instructions, always stays). */
+const MAX_HISTORY_MESSAGES = 400;
 
 /** JSON-RPC code of a failed turn: an implementation-defined server error, which ACP clients pass on with its message. */
 const AGY_FAILED_TURN_CODE = -32000;
@@ -186,10 +196,12 @@ export class AgyAcpAgent {
       isFirstPrompt: true,
       systemPrompt,
       cancelRequested: false,
+      history: [],
     };
 
     agyProc.onExit = () => {
       sessionData.isFirstPrompt = true;
+      sessionData.history = [];
     };
 
     this.sessions.set(sessionId, sessionData);
@@ -255,13 +267,20 @@ export class AgyAcpAgent {
     if (session.isFirstPrompt && session.systemPrompt) {
       fullPrompt = `[SYSTEM INSTRUCTIONS]\n${session.systemPrompt}\n[END SYSTEM INSTRUCTIONS]\n\n${rawText}`;
       session.isFirstPrompt = false;
+      session.history = [{ role: "system", content: session.systemPrompt }];
     }
 
     this.logger?.log(`[AgyAcpAgent] Sending prompt to agy (length: ${fullPrompt.length})`);
 
     const nostrMeta = parseNostrContext(rawText);
     const telemetry = await this.getTelemetry();
-    const turnHandle = telemetry?.startTurnSpan(sessionId, fullPrompt, process.env.AGY_MODEL, nostrMeta);
+    // The messages agy holds when the turn starts, for the trace of each model call (agy reports none of them).
+    const turnMessages: TraceMessage[] = [...session.history, { role: "user", content: rawText }];
+    const turnHandle = telemetry?.startTurnSpan(sessionId, fullPrompt, process.env.AGY_MODEL, nostrMeta, {
+      userText: rawText,
+      messages: turnMessages,
+      acpSessionId: sessionId,
+    });
     const metrics = await this.getMetrics();
     const startedAt = performance.now();
     let lastUsage: AgyUsage | undefined;
@@ -285,7 +304,7 @@ export class AgyAcpAgent {
         },
         onToolCall: async (event: ToolCallEvent): Promise<void> => {
           this.logger?.log(`[AgyAcpAgent] Tool call: ${event.toolName} (step ${event.stepIndex})`);
-          turnHandle?.startToolSpan(event.stepIndex, event.toolName, event.parameters);
+          turnHandle?.startToolSpan(event.stepIndex, event.toolName, event.parameters, event.startedAtMs);
           await this.client.notify(methods.client.session.update, {
             sessionId: params.sessionId,
             update: {
@@ -298,7 +317,10 @@ export class AgyAcpAgent {
         },
         onToolResult: async (event: ToolResultEvent): Promise<void> => {
           this.logger?.log(`[AgyAcpAgent] Tool result: ${event.toolName} (step ${event.stepIndex})`);
-          turnHandle?.endToolSpan(event.stepIndex, event.toolName, event.output, event.error);
+          turnHandle?.endToolSpan(event.stepIndex, event.toolName, event.output, event.error, event.endedAtMs);
+        },
+        onModelCall: (event: ModelCallEvent): void => {
+          turnHandle?.recordModelCall(event);
         },
         onUsage: async (usage): Promise<void> => {
           lastUsage = usage;
@@ -319,11 +341,9 @@ export class AgyAcpAgent {
 
       await session.process.drainQueue();
 
-      if (stopReason === "cancelled") {
-        turnHandle?.end("CANCELLED", assistantResponseText);
-      } else {
-        turnHandle?.end("OK", assistantResponseText);
-      }
+      const details = await this.turnDetails(session, turnHandle !== undefined);
+      const produced = turnHandle?.end(stopReason === "cancelled" ? "CANCELLED" : "OK", assistantResponseText, undefined, undefined, details);
+      this.remember(session, turnMessages, produced);
       telemetry?.backgroundFlush(1000);
       this.recordRun(metrics, {
         outcome: stopReason === "cancelled" ? "cancelled" : "ok",
@@ -334,7 +354,9 @@ export class AgyAcpAgent {
     } catch (err: unknown) {
       const failureKind = err instanceof AgyRunError ? err.kind : "error";
       const failureMessage = err instanceof Error ? err.message : String(err);
-      turnHandle?.end("ERROR", undefined, failureKind, failureMessage);
+      const details = await this.turnDetails(session, turnHandle !== undefined).catch(() => undefined);
+      const produced = turnHandle?.end("ERROR", undefined, failureKind, failureMessage, details);
+      this.remember(session, turnMessages, produced);
       telemetry?.backgroundFlush(1000);
       this.recordRun(metrics, {
         // a run that ends in an error after a cancel is the cancel's, as prompt() reports it
@@ -346,6 +368,41 @@ export class AgyAcpAgent {
       });
       throw err;
     }
+  }
+
+  /**
+   * What agy keeps about the turn's model calls and its stream leaves out: the model and the reasoning text of each call,
+   * from its conversation's transcript. Read only when the trace records the messages.
+   */
+  private async turnDetails(session: SessionData, tracing: boolean): Promise<TurnEndDetails | undefined> {
+    if (!tracing) {
+      return undefined;
+    }
+    const conversationId = session.process.getConversationId();
+    const model = session.process.getModel();
+    if (!captureLlmMessages() || !conversationId) {
+      return { model };
+    }
+    try {
+      const calls = new Set(session.process.getTurnModelSteps());
+      return { model, planner: await readPlannerDetails(conversationId, calls) };
+    } catch (err) {
+      this.logger?.error(`[AgyAcpAgent] Could not read agy's transcript for the trace: ${err instanceof Error ? err.message : String(err)}`);
+      return { model };
+    }
+  }
+
+  /** Adds a turn's messages to what the session's agy holds: the next turn's calls receive them. */
+  private remember(session: SessionData, turnMessages: TraceMessage[], produced: TraceMessage[] | void): void {
+    if (!produced) {
+      return;
+    }
+    const history = [...turnMessages, ...produced];
+    if (history.length > MAX_HISTORY_MESSAGES) {
+      const head = history[0]?.role === "system" ? [history[0]] : [];
+      history.splice(head.length, history.length - MAX_HISTORY_MESSAGES);
+    }
+    session.history = history;
   }
 
   /** Records a run and exports it now, in the background: metrics never fail, delay or change a turn. */

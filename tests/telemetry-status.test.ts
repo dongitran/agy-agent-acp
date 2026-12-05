@@ -50,8 +50,18 @@ describe("span status of a turn (F3 / OTel Specification Compliance)", () => {
     const spans = await runTurn((t) => t.end("ERROR", undefined, "exited", "agy process terminated unexpectedly"));
     expect(spans.agent_turn.status.code).toBe(SpanStatusCode.ERROR);
     expect(spans.agent_turn.attributes["agy.failure_kind"]).toBe("exited");
-    expect(spans.llm.status.code).toBe(SpanStatusCode.ERROR);
     expect(spans.tool.status.code).toBe(SpanStatusCode.ERROR);
+    // agy reported no model call before it died: there is no call to show, the turn's span carries the failure
+    expect(spans.llm).toBeUndefined();
+  });
+
+  it("a model call that finished stays OK when the turn fails after it", async () => {
+    const spans = await runTurn((t) => {
+      t.recordModelCall({ stepIndex: 1, endedAtMs: Date.now(), durationSeconds: 0.5, usage: { input_tokens: 10, output_tokens: 2 }, text: "" });
+      t.end("ERROR", undefined, "error-result", "model API returned 503");
+    });
+    expect(spans.agent_turn.status.code).toBe(SpanStatusCode.ERROR);
+    expect(spans.llm.status.code).toBe(SpanStatusCode.OK);
   });
 
   it("an OK turn sets OK status on agent and llm spans", async () => {
