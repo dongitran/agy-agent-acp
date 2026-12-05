@@ -21,7 +21,7 @@ import * as fs from "node:fs";
 import { AgyProcess, AgyRunError, ModelCallEvent, ToolCallEvent, ToolResultEvent } from "./agy-process.js";
 import { getPackageVersion, Logger, nodeToWebReadable, nodeToWebWritable, sleep } from "./utils.js";
 import { captureLlmMessages, initTelemetry, parseNostrContext, TelemetryEngine, TurnEndDetails } from "./telemetry.js";
-import { readPlannerDetails } from "./transcript.js";
+import { readPlannerDetails, readStepOutput, type SavedStepOutput } from "./transcript.js";
 import type { TraceMessage } from "./trace-messages.js";
 import { initMetrics, MetricsService, RunRecord } from "./metrics.js";
 import type { AgyUsage } from "./agy-process.js";
@@ -317,6 +317,14 @@ export class AgyAcpAgent {
         },
         onToolResult: async (event: ToolResultEvent): Promise<void> => {
           this.logger?.log(`[AgyAcpAgent] Tool result: ${event.toolName} (step ${event.stepIndex})`);
+          if (turnHandle && event.output === undefined && !event.error) {
+            // agy's stream carries a short output only: a long one is in a file of its conversation's folder
+            const saved = await this.savedToolOutput(session, event.stepIndex);
+            if (saved) {
+              turnHandle.endToolSpan(event.stepIndex, event.toolName, saved.text, undefined, event.endedAtMs, saved.bytes);
+              return;
+            }
+          }
           turnHandle?.endToolSpan(event.stepIndex, event.toolName, event.output, event.error, event.endedAtMs);
         },
         onModelCall: (event: ModelCallEvent): void => {
@@ -389,6 +397,20 @@ export class AgyAcpAgent {
     } catch (err) {
       this.logger?.error(`[AgyAcpAgent] Could not read agy's transcript for the trace: ${err instanceof Error ? err.message : String(err)}`);
       return { model };
+    }
+  }
+
+  /** The output agy kept in a file for a tool step its stream reported without one; undefined when there is none. */
+  private async savedToolOutput(session: SessionData, stepIndex: number): Promise<SavedStepOutput | undefined> {
+    const conversationId = session.process.getConversationId();
+    if (!conversationId) {
+      return undefined;
+    }
+    try {
+      return await readStepOutput(conversationId, stepIndex);
+    } catch (err) {
+      this.logger?.error(`[AgyAcpAgent] Could not read the output of step ${stepIndex}: ${err instanceof Error ? err.message : String(err)}`);
+      return undefined;
     }
   }
 

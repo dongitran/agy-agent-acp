@@ -46,7 +46,7 @@ describe("per-call LLM spans", () => {
 
   /** A two-call turn: the model asks for a shell command and an MCP search, then answers. */
   function runTurn(
-    options: { tools?: Array<{ step: number; name: string; params: unknown; output: string }>; end?: "OK" | "ERROR" | "CANCELLED" } = {}
+    options: { tools?: Array<{ step: number; name: string; params: unknown; output: string; savedBytes?: number }>; end?: "OK" | "ERROR" | "CANCELLED" } = {}
   ) {
     const system: { role: "system"; content: string } = { role: "system", content: "You are the canary." };
     const user: { role: "user"; content: string } = { role: "user", content: "How many agents?" };
@@ -74,7 +74,7 @@ describe("per-call LLM spans", () => {
     });
     for (const t of tools) {
       turn.startToolSpan(t.step, t.name, t.params, t0 + 3000);
-      turn.endToolSpan(t.step, t.name, t.output, undefined, t0 + 3100);
+      turn.endToolSpan(t.step, t.name, t.output, undefined, t0 + 3100, t.savedBytes);
     }
     turn.recordModelCall({
       stepIndex: 4,
@@ -215,6 +215,28 @@ describe("per-call LLM spans", () => {
     );
     expect(JSON.stringify(spans.map((s) => s.attributes))).not.toContain("SECRET SCREEN");
     expect(JSON.stringify(produced)).not.toContain("SECRET SCREEN");
+  });
+
+  it("records an output read from the file agy kept it in, with the size of the whole file", () => {
+    const search = { ServerName: "knowledge", ToolName: "knowledge_search", Arguments: { query: "agents" } };
+    const { spans } = runTurn({
+      tools: [{ step: 2, name: "call_mcp_tool", params: search, output: "first part of a long result", savedBytes: 24363 }],
+    });
+    const mcp = byName(spans, "tool:mcp__knowledge__knowledge_search")[0];
+    expect(attr(mcp, "output.value")).toBe("first part of a long result");
+    expect(attr(mcp, "tool.output_bytes")).toBe(24363);
+    expect(attr(mcp, "agy.tool.output_from_file")).toBe(true);
+    const [, second] = byName(spans, "llm:");
+    expect(attr(second, "llm.input_messages.3.message.content")).toBe("first part of a long result");
+  });
+
+  it("gives the size of the whole file, not of what was read, for an output it withholds", () => {
+    const look = { ServerName: "meeting-gate", ToolName: "meeting_screen_look", Arguments: {} };
+    const { spans } = runTurn({ tools: [{ step: 2, name: "call_mcp_tool", params: look, output: "SECRET SCREEN", savedBytes: 5000 }] });
+    const [, second] = byName(spans, "llm:");
+    expect(attr(second, "llm.input_messages.3.message.content")).toBe("[output not captured: mcp__meeting-gate__meeting_screen_look, 5000 bytes]");
+    expect(attr(byName(spans, "tool:")[0], "tool.output_bytes")).toBe(5000);
+    expect(JSON.stringify(spans.map((s) => s.attributes))).not.toContain("SECRET SCREEN");
   });
 
   it("describes the agent and the Buzz thread on the turn span", () => {

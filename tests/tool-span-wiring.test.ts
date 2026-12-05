@@ -1,4 +1,7 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, afterEach } from "vitest";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { AgyAcpAgent } from "../src/agy-agent.js";
 import { initTelemetry } from "../src/telemetry.js";
 import type { AgentContext } from "@agentclientprotocol/sdk";
@@ -60,6 +63,57 @@ describe("tool span wiring between AgyProcess and AgyAcpAgent", () => {
 
     expect(turnHandle.startToolSpan).toHaveBeenCalledWith(10, "run_command", { CommandLine: "cmd-10" }, expect.any(Number));
     expect(turnHandle.endToolSpan).toHaveBeenCalledWith(10, "run_command", "fast-out", undefined, expect.any(Number));
+  });
+
+  describe("a tool output agy kept in a file", () => {
+    const conversation = "d29ac72c-dc82-4972-8f53-c0ec958b7f3e";
+    let brain: string | undefined;
+    afterEach(() => {
+      vi.unstubAllEnvs();
+      if (brain) {
+        rmSync(brain, { recursive: true, force: true });
+        brain = undefined;
+      }
+    });
+
+    const run = async (done: Record<string, unknown>, saved?: string) => {
+      brain = mkdtempSync(join(tmpdir(), "agy-brain-"));
+      vi.stubEnv("AGY_ACP_BRAIN_DIR", brain);
+      if (saved !== undefined) {
+        const steps = join(brain, conversation, ".system_generated", "steps", "5");
+        mkdirSync(steps, { recursive: true });
+        writeFileSync(join(steps, "output.txt"), saved);
+      }
+      const agent = new AgyAcpAgent({ notify: vi.fn() } as unknown as AgentContext);
+      const turnHandle = { startToolSpan: vi.fn(), endToolSpan: vi.fn(), recordModelCall: vi.fn(), recordUsage: vi.fn(), end: vi.fn() };
+      (agent as any).telemetry = { startTurnSpan: () => turnHandle, backgroundFlush: vi.fn(), shutdown: vi.fn() };
+      const { sessionId } = await agent.newSession({ cwd: "/workspace" });
+      const proc = (agent as any).sessions.get(sessionId).process;
+      proc.conversationId = conversation;
+      proc.sendPrompt = vi.fn().mockImplementation(async (_prompt: string, callbacks: unknown) => {
+        proc.currentTurnCallbacks = callbacks;
+        await proc.handleLine(step(5, "ACTIVE"));
+        await proc.handleLine(step(5, "DONE", done));
+        return "end_turn";
+      });
+      await agent.prompt({ sessionId, prompt: [{ type: "text", text: "go" }] });
+      return turnHandle;
+    };
+
+    it("takes the output and its size from the file when the stream reports none", async () => {
+      const handle = await run({}, "the long result");
+      expect(handle.endToolSpan).toHaveBeenCalledWith(5, "run_command", "the long result", undefined, expect.any(Number), 15);
+    });
+
+    it("keeps the stream's output when it has one", async () => {
+      const handle = await run({ output: "short" }, "the long result");
+      expect(handle.endToolSpan).toHaveBeenCalledWith(5, "run_command", "short", undefined, expect.any(Number));
+    });
+
+    it("reports no output when the stream has none and agy saved none", async () => {
+      const handle = await run({});
+      expect(handle.endToolSpan).toHaveBeenCalledWith(5, "run_command", undefined, undefined, expect.any(Number));
+    });
   });
 
   it("records error when tool fails with ERROR state", async () => {

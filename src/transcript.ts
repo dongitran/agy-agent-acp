@@ -1,6 +1,7 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { open } from "node:fs/promises";
+import { setTimeout as sleep } from "node:timers/promises";
 
 /**
  * What agy keeps about a model call that its stream-json output leaves out. Every conversation has a transcript,
@@ -67,4 +68,55 @@ export async function readPlannerDetails(conversationId: string, steps: Readonly
     }
   }
   return details;
+}
+
+/** What agy kept of a tool step's output in a file of its own. */
+export interface SavedStepOutput {
+  /** The start of the file, at most `maxBytes` of it. */
+  text: string;
+  /** The size of the whole file. */
+  bytes: number;
+}
+
+/** The most of an output file read for a trace: a recorded value is cut far below this anyway (`AGY_ACP_TRACE_VALUE_CHARS`). */
+export const MAX_SAVED_OUTPUT_BYTES = 1024 * 1024;
+
+async function readFileHead(path: string, maxBytes: number): Promise<SavedStepOutput | undefined> {
+  let handle;
+  try {
+    handle = await open(path, "r");
+    const { size } = await handle.stat();
+    const length = Math.min(size, maxBytes);
+    const buffer = Buffer.alloc(length);
+    const { bytesRead } = await handle.read(buffer, 0, length, 0);
+    return { text: buffer.subarray(0, bytesRead).toString("utf8"), bytes: size };
+  } catch {
+    return undefined;
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
+}
+
+/**
+ * The output of a tool step that agy's stream left out. agy keeps the output of a command or an MCP tool in
+ * `<brain>/<conversation id>/.system_generated/steps/<step index>/output.txt`, and reports it in its stream only when it is
+ * short: a long one (a search result, a page) is "saved to" that file and the step's `output` is missing. Undefined when
+ * the step has no such file; a file that is not there yet is waited for once, since agy writes it as the step ends.
+ */
+export async function readStepOutput(
+  conversationId: string,
+  stepIndex: number,
+  maxBytes: number = MAX_SAVED_OUTPUT_BYTES,
+  retryDelayMs = 100
+): Promise<SavedStepOutput | undefined> {
+  if (!/^[A-Za-z0-9-]+$/.test(conversationId) || !Number.isInteger(stepIndex) || stepIndex < 0) {
+    return undefined;
+  }
+  const path = join(brainDir(), conversationId, ".system_generated", "steps", String(stepIndex), "output.txt");
+  const first = await readFileHead(path, maxBytes);
+  if (first || retryDelayMs <= 0) {
+    return first;
+  }
+  await sleep(retryDelayMs);
+  return readFileHead(path, maxBytes);
 }

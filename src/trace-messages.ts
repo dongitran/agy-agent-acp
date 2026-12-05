@@ -42,6 +42,8 @@ export interface ToolRecord {
   callId: string;
   params: unknown;
   output?: string;
+  /** The size of the output when `output` holds only the start of it (agy kept it in a file). */
+  outputBytes?: number;
   error?: { type?: string; message?: string };
   startedAtMs: number;
   endedAtMs?: number;
@@ -159,7 +161,7 @@ export function toolCallOf(tool: ToolRecord): TraceToolCall {
 export function toolResultOf(tool: ToolRecord): TraceMessage {
   let content: string;
   if (!tool.outputCaptured) {
-    const bytes = tool.output === undefined ? 0 : Buffer.byteLength(tool.output, "utf8");
+    const bytes = tool.outputBytes ?? (tool.output === undefined ? 0 : Buffer.byteLength(tool.output, "utf8"));
     content = `[output not captured: ${tool.displayName}, ${bytes} bytes]`;
   } else if (tool.error) {
     content = redactSecrets(tool.error.message || tool.error.type || "tool error");
