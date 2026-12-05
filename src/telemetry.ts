@@ -47,7 +47,9 @@ export interface TurnSpanHandle {
     toolName: string,
     output?: string,
     error?: { type?: string; message?: string },
-    endedAtMs?: number
+    endedAtMs?: number,
+    /** The output was read from the file agy kept it in (the stream left it out): the size of the whole file. */
+    savedOutputBytes?: number
   ): void;
   /** A model call finished: the span of the call is made when the turn ends, with its messages rebuilt. */
   recordModelCall(call: ModelCallEvent): void;
@@ -383,7 +385,8 @@ export async function initTelemetry(logger?: Logger, options: { exporter?: SpanE
           _toolName: string,
           output?: string,
           error?: { type?: string; message?: string },
-          toolEndedAtMs: number = Date.now()
+          toolEndedAtMs: number = Date.now(),
+          savedOutputBytes?: number
         ): void {
           const toolSpan = activeToolSpans.get(stepIndex);
           const record = toolRecords.get(stepIndex);
@@ -395,6 +398,7 @@ export async function initTelemetry(logger?: Logger, options: { exporter?: SpanE
             return;
           }
           record.output = output;
+          record.outputBytes = savedOutputBytes;
           record.error = error;
           record.endedAtMs = toolEndedAtMs;
 
@@ -412,7 +416,10 @@ export async function initTelemetry(logger?: Logger, options: { exporter?: SpanE
           }
 
           if (output !== undefined) {
-            toolSpan.setAttribute("tool.output_bytes", Buffer.byteLength(output, "utf8"));
+            toolSpan.setAttribute("tool.output_bytes", savedOutputBytes ?? Buffer.byteLength(output, "utf8"));
+            if (savedOutputBytes !== undefined) {
+              toolSpan.setAttribute("agy.tool.output_from_file", true);
+            }
             if (record.outputCaptured) {
               toolSpan.setAttribute("output.value", truncatePayload(redactSecrets(output), limits.valueChars));
               toolSpan.setAttribute("output.mime_type", "text/plain");

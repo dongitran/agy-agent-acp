@@ -195,6 +195,11 @@ turn's user message, and each earlier call's answer (its text and its tool calls
 reasoning is `agy.thinking`, and is left out for a call that follows a tool whose output is not captured, since it may
 describe that output. A tool call in a message and its `TOOL` span share one id (`tool.call_id`).
 
+`agy` puts a tool's output in its stream only when it is short; the output of a long one (a search result, a page) is
+saved to `<brain>/<conversation>/.system_generated/steps/<step>/output.txt` and the step's `output` is missing. The adapter
+reads that file (its first MiB) for such a step, so the `TOOL` span and the messages show the result; `tool.output_bytes` is
+the size of the whole file and `agy.tool.output_from_file` is true.
+
 Every recorded text is redacted (known tokens and the process's own secrets) and cut to `AGY_ACP_TRACE_VALUE_CHARS`.
 
 | Variable | Description | Default |
