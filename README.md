@@ -320,20 +320,6 @@ npm install && npm run lint && npm run typecheck && npm test && npm run build &&
 
 See [CONTRIBUTING.md](./CONTRIBUTING.md) for the workflow and [SECURITY.md](./SECURITY.md) to report a vulnerability.
 
-### Trying the traces locally
-
-Point a test run at a throw-away Phoenix project of your own so test turns stay out of real projects: set
-`PHOENIX_PROJECT_NAME=<name>-dev`, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=<PHOENIX_URL>/v1/traces`, `PHOENIX_API_KEY`,
-`OTEL_CAPTURE_LLM_MESSAGES=true` and `OTEL_CAPTURE_TOOL_OUTPUT=true`, then inspect the turns in Phoenix's **Sessions** view.
-Delete the project when done (GraphQL `deleteProject` removes the project and its traces):
-
-```bash
-id=$(printf 'Authorization: Bearer %s\n' "$PHOENIX_API_KEY" | curl -sS -H @- "$PHOENIX_URL/v1/projects/<name>-dev" | node -e 'console.log(JSON.parse(require("fs").readFileSync(0,"utf8")).data.id)')
-printf 'Authorization: Bearer %s\n' "$PHOENIX_API_KEY" | curl -sS -H @- -H 'Content-Type: application/json' \
-  -d "{\"query\":\"mutation { deleteProject(id: \\\"$id\\\") { projects { edges { node { id name } } } } }\"}" \
-  "$PHOENIX_URL/graphql"
-```
-
 ---
 
 ## 📄 License
