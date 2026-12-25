@@ -1,4 +1,4 @@
-import { spawn, ChildProcess } from "node:child_process";
+import { execFile, spawn, ChildProcess } from "node:child_process";
 import * as readline from "node:readline";
 import { Logger } from "./utils.js";
 
@@ -146,6 +146,26 @@ function stopReasonOf(status = "", finishedReason = ""): "end_turn" | "cancelled
   return status === "SUCCESS" ? "end_turn" : null;
 }
 
+/**
+ * Sessions with MCP servers give agy a second workspace folder with `--add-dir`. Before 1.5.32 such a folder took the
+ * working directory's place as the primary workspace when it sorted first (agy's changelog,
+ * https://github.com/google-antigravity/antigravity-cli/blob/main/CHANGELOG.md).
+ */
+export const MIN_AGY_VERSION_FOR_MCP = "1.5.32";
+
+/** The x.y.z of `agy --version`, undefined when it printed none. Rejects when agy could not be run. */
+export function readAgyVersion(): Promise<string | undefined> {
+  return new Promise((resolve, reject) => {
+    execFile("agy", ["--version"], { timeout: 10_000, env: process.env }, (err, stdout, stderr) => {
+      if (err) {
+        reject(err);
+        return;
+      }
+      resolve(/\d+\.\d+\.\d+/.exec(`${stdout}\n${stderr}`)?.[0]);
+    });
+  });
+}
+
 const withTimeout = <T>(promise: Promise<T> | void, ms = 3000): Promise<T | void> => {
   if (!promise || typeof (promise as Promise<T>).then !== "function") {
     return Promise.resolve(promise);
@@ -163,6 +183,8 @@ export class AgyProcess {
   private rl: readline.Interface | null = null;
   private cwd: string;
   private logger?: Logger;
+  /** Folders agy adds to its workspace (`--add-dir`). */
+  private addDirs: readonly string[];
   private conversationId?: string;
   private model?: string;
   private currentTurnResolve: ((stopReason: string) => void) | null = null;
@@ -206,9 +228,10 @@ export class AgyProcess {
     return this.model;
   }
 
-  constructor(cwd: string, logger?: Logger) {
+  constructor(cwd: string, logger?: Logger, addDirs: readonly string[] = []) {
     this.cwd = cwd;
     this.logger = logger;
+    this.addDirs = addDirs;
   }
 
   public start(): void {
@@ -222,6 +245,7 @@ export class AgyProcess {
       "--output-format",
       "stream-json",
       "--dangerously-skip-permissions",
+      ...this.addDirs.flatMap((dir) => ["--add-dir", dir]),
     ];
 
     this.logger?.log(`[AgyProcess] Spawning agy in ${this.cwd} with args: ${args.join(" ")}`);

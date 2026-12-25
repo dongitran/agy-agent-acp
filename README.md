@@ -73,6 +73,7 @@ It bridges headless orchestrators (relays, bots, multi-agent frameworks) with `a
 - 🛡 **Resilient Process Supervision**: Robust JSON line buffering, error recovery, signal escalation (`SIGTERM` $\rightarrow$ `SIGKILL`), and crash isolation.
 - ✅ **Only a Finished Run Ends the Turn**: `end_turn` means `agy` reported `SUCCESS` with no `finished_reason`. A run reported as `CANCELED`, `INTERRUPTED`, `WAITING` or `finished_reason: interrupted` ends as `cancelled`; `INVALID`, `RUNNING`, `print_timeout` and any other result fail the turn (below).
 - 🚨 **Failed Runs Fail the Turn**: When `agy` cannot run a turn (an `ERROR` result such as a 401 or 503 from the model API, or an `agy` that exits before answering), the prompt fails with a JSON-RPC error (`-32000`, message `agy: <agy's reason>`) instead of ending as if `agy` had answered, so the ACP client can retry it or tell the user.
+- 🔌 **MCP Servers per Session**: HTTP MCP servers that the client passes in `session/new` are handed to that session's `agy`, without writing their URLs or headers to disk. See [MCP servers](#-mcp-servers).
 - 🔑 **Sign-in Retry**: `agy` gives its silent sign-in a fixed 10 seconds (no flag or setting changes it). When the stored access token has expired and the token refresh is slower than that, `agy` fails with `authentication failed or timed out` although the login is fine. If that happens before `agy` reported anything for the turn, the adapter runs the same prompt again on a fresh `agy` (twice by default, after 2 s and 4 s), sending the system prompt again.
 - 🔭 **Traces (OpenInference / Arize Phoenix)**: With `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` set, every turn is one trace: an `AGENT` span with the Buzz thread as `session.id`, one `LLM` span for each model call (its own start, end, tokens, model and — when `OTEL_CAPTURE_LLM_MESSAGES=true` — the messages it received, its answer with the tool calls it made, and its reasoning) and one `TOOL` span for each tool call. See [Traces](#-traces).
 - 📈 **Run Metrics (OTLP)**: With `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` set, every `agy` run is counted by how it ended — `ok`, `cancelled`, or `error` with a fixed class (`capacity`, `quota`, `unavailable`, `auth`, `timeout`, `network`, …) and its HTTP status — with its duration and tokens, pushed as OpenTelemetry metrics. See [Run metrics](#-run-metrics).
@@ -93,6 +94,7 @@ sequenceDiagram
     Adapter-->>Harness: { agentInfo: { name: "agy-agent-acp" }, capabilities: {...} }
 
     Harness->>Adapter: session/new { cwd: "/workspace", mcpServers: [...] }
+    Note over Adapter: HTTP MCP servers: check them, serve them to agy on loopback
     Adapter-->>Harness: { sessionId: "uuid-v4" }
 
     Harness->>Adapter: session/prompt { sessionId: "uuid-v4", prompt: "Build feature X" }
@@ -120,7 +122,7 @@ sequenceDiagram
 ### 1. Prerequisites
 
 - **Node.js**: `v20.0.0` or higher
-- **Google Antigravity CLI**: `agy` installed and authenticated on your machine (`agy auth login`)
+- **Google Antigravity CLI**: `agy` installed and authenticated on your machine (`agy auth login`); 1.5.32 or later for [MCP servers](#-mcp-servers)
 
 ### 2. Global Installation
 
@@ -168,6 +170,26 @@ npm link
 | `AGY_ACP_EXIT_AFTER_TURN` | `1`: end the `agy` process after each turn and start a fresh one for the next prompt (an idle `agy` holds 75-100 MB; useful when the client keeps many sessions open) | unset |
 
 `agy` itself is spawned as `agy` from `$PATH`, with the adapter's environment.
+
+---
+
+## 🔌 MCP servers
+
+The adapter advertises `agentCapabilities.mcpCapabilities.http`: the `http` (Streamable HTTP) servers of `session/new`'s
+`mcpServers` are loaded by that session's `agy`. `agy`'s headless mode has no per-session option for them, so the adapter
+uses a workspace folder ([MCP](https://antigravity.google/docs/mcp.md),
+[customization discovery](https://antigravity.google/docs/customization-discovery.md)):
+
+- Each session with servers gets a temporary folder that `agy` adds to its workspace (`--add-dir`). Its
+  `.agents/mcp_config.json` names a gateway on `127.0.0.1` behind a random per-session path, never the server itself.
+- The gateway runs in the adapter. It keeps the client's URLs and headers in memory only, forwards `agy`'s requests with
+  those headers, and removes the folder when the session ends. They reach neither disk, nor the logs, nor the traces.
+- MCP's handshake is kept for the session, so a restarted `agy` (a cancel, a sign-in retry, `AGY_ACP_EXIT_AFTER_TURN`)
+  does not open a second session at a server that allows only one.
+- `session/new` fails when a server cannot be opened (unreachable, refused, HTTP 404 or 5xx, or no answer within 10
+  seconds), or when `agy` is older than 1.5.32. Later failures come back as errors of the tool calls.
+- Servers of other kinds (stdio, SSE) are not passed to `agy`. The MCP servers in your own `agy` configuration load as
+  before.
 
 ---
 
@@ -293,8 +315,8 @@ ENTRYPOINT ["agy-agent-acp"]
 
 | ACP Method | Wire Type | Description |
 | :--- | :--- | :--- |
-| `initialize` | Request / Response | Negotiates client & agent capabilities and protocol versions. |
-| `session/new` | Request / Response | Allocates a new conversation session and validates workspace directory. |
+| `initialize` | Request / Response | Negotiates capabilities and the protocol version (1 or 2). |
+| `session/new` | Request / Response | Allocates a new session and checks the HTTP MCP servers it is given. |
 | `session/prompt` | Request / Response | Dispatches user instruction into `agy` and triggers turn execution. |
 | `session/update` | Notification | Streams `agent_message_chunk`, `tool_call`, and `usage_update` events. |
 | `session/cancel` | Request / Response | Interrupts running generation turns via process signals. |
