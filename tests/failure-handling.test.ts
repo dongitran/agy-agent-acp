@@ -269,12 +269,36 @@ describe("AgyAcpAgent: a sign-in that did not finish is run again on a fresh agy
 
   it("does not retry another failure, nor a sign-in failure after agy produced output", async () => {
     const other = await sessionWith([new AgyRunError("503 No capacity", "error-result", true)]);
-    await expect(ask(other.agent, other.sessionId)).rejects.toMatchObject({ code: -32000, message: "agy: 503 No capacity" });
+    await expect(ask(other.agent, other.sessionId)).rejects.toMatchObject({ code: -32603, message: "agy: 503 No capacity" });
     expect(other.prompts).toHaveLength(1);
 
     const late = await sessionWith([new AgyRunError(SIGN_IN_FAILURE, "sign-in", false)]);
     await expect(ask(late.agent, late.sessionId)).rejects.toBeInstanceOf(RequestError);
     expect(late.prompts).toHaveLength(1);
+  });
+
+  // ACP reads -32000 as "authentication required": Buzz 1.x then tells the user to sign in and restarts the adapter.
+  it.each([
+    ["no capacity", new AgyRunError("503 No capacity available for model", "error-result", true)],
+    ["a spent quota", new AgyRunError("Individual quota reached. Resets in 5h44m49s.", "error-result", true)],
+    ["a server error", new AgyRunError("UNKNOWN (code 500): Authentication backend unknown error.", "error-result", true)],
+    ["the network", new AgyRunError("There was a network issue connecting to the server.", "error-result", true)],
+    ["a run it did not finish", new AgyRunError("agy did not finish the run (status=INVALID)", "error-result", true)],
+    ["an agy that died", new AgyRunError("agy exited with code 3, signal null before it answered", "exited", true)],
+    ["an agy that did not start", new Error("spawn agy ENOENT")],
+    ["a fault of the adapter that names a 401", new Error("unexpected HTTP 401")],
+  ])("a turn that failed on %s answers -32603, not -32000", async (_, failure) => {
+    const { agent, sessionId } = await sessionWith([failure]);
+    await expect(ask(agent, sessionId)).rejects.toMatchObject({ code: -32603, message: `agy: ${failure.message}` });
+  });
+
+  it.each([
+    ["a rejected login", new AgyRunError("UNAUTHENTICATED (code 401): Invalid credentials.", "error-result", true)],
+    ["a refused account", new AgyRunError("PERMISSION_DENIED (code 403): Access denied.", "error-result", true)],
+    ["a sign-in that failed after output", new AgyRunError(SIGN_IN_FAILURE, "sign-in", false)],
+  ])("a turn that failed on %s answers -32000", async (_, failure) => {
+    const { agent, sessionId } = await sessionWith([failure]);
+    await expect(ask(agent, sessionId)).rejects.toMatchObject({ code: -32000, message: `agy: ${failure.message}` });
   });
 
   it("AGY_ACP_SIGNIN_RETRIES=0 turns the retry off", async () => {

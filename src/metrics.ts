@@ -59,7 +59,7 @@ function httpCodeOf(message: string): string {
 /**
  * Reduces how an agy run failed to a fixed class. `kind` is AgyRunError's (sign-in | error-result | exited) or
  * "error" for anything else the turn threw. The order matters: a capacity 503 is a 503, and a message can name both a
- * network failure and a status.
+ * network failure and a status. The `auth` class also picks the JSON-RPC code of a failed turn (agy-agent.ts).
  */
 export function classifyAgyError(message: string | undefined, kind: string | undefined): ErrorClassification {
   const text = message ?? "";

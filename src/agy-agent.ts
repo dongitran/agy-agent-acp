@@ -32,7 +32,7 @@ import { getPackageVersion, Logger, nodeToWebReadable, nodeToWebWritable, sleep 
 import { captureLlmMessages, initTelemetry, parseNostrContext, TelemetryEngine, TurnEndDetails } from "./telemetry.js";
 import { readPlannerDetails, readStepOutput, type SavedStepOutput } from "./transcript.js";
 import type { TraceMessage } from "./trace-messages.js";
-import { initMetrics, MetricsService, RunRecord } from "./metrics.js";
+import { classifyAgyError, initMetrics, MetricsService, RunRecord } from "./metrics.js";
 import type { AgyUsage } from "./agy-process.js";
 
 interface SessionData {
@@ -56,8 +56,12 @@ interface SessionData {
 /** Messages kept per session for the traces' inputs (the first one, the system instructions, always stays). */
 const MAX_HISTORY_MESSAGES = 400;
 
-/** JSON-RPC code of a failed turn: an implementation-defined server error, which ACP clients pass on with its message. */
-const AGY_FAILED_TURN_CODE = -32000;
+/**
+ * JSON-RPC codes of a failed turn; ACP clients pass both on with its message. ACP reads -32000 as "authentication
+ * required" (Buzz 1.x then asks the user to sign in and restarts the adapter), so only a failed sign-in answers it.
+ */
+const AUTH_REQUIRED_CODE = -32000;
+const FAILED_TURN_CODE = -32603;
 
 function envInt(name: string, fallback: number, min: number, max: number): number {
   const raw = process.env[name];
@@ -350,7 +354,9 @@ export class AgyAcpAgent {
         // turn with backoff and, when its retries are spent, tell the thread why.
         const message = err instanceof Error ? err.message : String(err);
         this.logger?.error(`[AgyAcpAgent] Turn failed: ${message}`);
-        throw new RequestError(AGY_FAILED_TURN_CODE, `agy: ${message}`);
+        // Only agy's own report can say the login is the problem: anything else the turn threw is the adapter's.
+        const signInNeeded = err instanceof AgyRunError && classifyAgyError(message, err.kind).errorClass === "auth";
+        throw new RequestError(signInNeeded ? AUTH_REQUIRED_CODE : FAILED_TURN_CODE, `agy: ${message}`);
       }
     }
   }
