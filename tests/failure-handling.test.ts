@@ -81,6 +81,54 @@ describe("AgyProcess: a run agy could not finish fails the turn", () => {
     await expect(turn).rejects.toMatchObject({ kind: "error-result", beforeOutput: false, message: "503 No capacity" });
   });
 
+  it.each([
+    { status: "CANCELED" },
+    { status: "CANCELLED" },
+    { status: "INTERRUPTED" },
+    { status: "WAITING" },
+    { status: "SUCCESS", finished_reason: "interrupted" },
+  ])("a %j result ends the turn as cancelled, not end_turn, and keeps its text", async (result) => {
+    const agy = new AgyProcess("/w", logger);
+    const onTextDelta = vi.fn();
+    const turn = agy.sendPrompt("hello", { onTextDelta });
+    children[0].stdout.write(line({ event: "result", result: { ...result, response: "half an answer" } }));
+
+    await expect(turn).resolves.toBe("cancelled");
+    expect(onTextDelta).toHaveBeenCalledWith("half an answer");
+  });
+
+  it.each([
+    { status: "INVALID" },
+    { status: "RUNNING" },
+    { status: "SUCCESS", finished_reason: "print_timeout" },
+    { status: "SUCCESS", finished_reason: "error" },
+    { status: "CANCELED", finished_reason: "print_timeout" },
+    { status: "A_STATUS_ADDED_LATER" },
+    {},
+  ])("a %j result fails the turn", async (result) => {
+    const agy = new AgyProcess("/w", logger);
+    const turn = agy.sendPrompt("hello", {});
+    children[0].stdout.write(line({ event: "result", result }));
+
+    await expect(turn).rejects.toMatchObject({
+      kind: "error-result",
+      message: expect.stringContaining(`agy did not finish the run (status=${result.status}`),
+    });
+  });
+
+  it("an ERROR result that also says why it ended early fails the turn as any ERROR does", async () => {
+    const agy = new AgyProcess("/w", logger);
+    const named = agy.sendPrompt("one", {});
+    children[0].stdout.write(
+      line({ event: "result", result: { status: "ERROR", finished_reason: "interrupted", error: "interrupted" } }),
+    );
+    await expect(named).rejects.toMatchObject({ kind: "error-result", message: "interrupted" });
+
+    const unnamed = agy.sendPrompt("two", {});
+    children[0].stdout.write(line({ event: "result", result: { status: "ERROR", finished_reason: "error" } }));
+    await expect(unnamed).rejects.toMatchObject({ message: "agy ended the run with an error" });
+  });
+
   it("an agy that exits non-zero with the turn open rejects as exited; a clean exit still ends the turn", async () => {
     const agy = new AgyProcess("/w", logger);
     const failed = agy.sendPrompt("one", {});

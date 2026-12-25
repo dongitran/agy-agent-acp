@@ -41,6 +41,8 @@ export interface AgyEvent {
   result?: {
     conversation_id?: string;
     status?: string;
+    /** Set by agy 1.4.11 and later when a turn ended early: `print_timeout`, `interrupted` or `error`. */
+    finished_reason?: string;
     response?: string;
     error?: string;
     duration_seconds?: number;
@@ -90,7 +92,10 @@ export interface TurnCallbacks {
   onModelCall?: (event: ModelCallEvent) => Promise<void> | void;
 }
 
-/** How an agy run failed: a sign-in that did not finish, an ERROR result, or an agy that died before it answered. */
+/**
+ * How an agy run failed: a sign-in that did not finish, a result for a run that errored or did not finish, or an agy
+ * that died before it answered.
+ */
 export type AgyFailureKind = "sign-in" | "error-result" | "exited";
 
 /**
@@ -118,6 +123,27 @@ const SIGN_IN_ERROR = /authentication (failed|required)|not logged in|silent aut
 
 export function isSignInError(message: string | undefined): boolean {
   return typeof message === "string" && SIGN_IN_ERROR.test(message);
+}
+
+/**
+ * Statuses of a run that stopped short of an answer without failing: it was canceled or interrupted, or agy is waiting
+ * for input. A failed turn would make the client run the same prompt again. CANCELLED is kept beside the documented
+ * CANCELED.
+ */
+const UNFINISHED_NOT_FAILED = new Set(["CANCELED", "CANCELLED", "INTERRUPTED", "WAITING"]);
+
+/**
+ * The ACP stop reason for agy's result, or null when the turn is to fail. Only a SUCCESS without finished_reason is an
+ * answer; a status this does not know fails rather than passing for one.
+ */
+function stopReasonOf(status = "", finishedReason = ""): "end_turn" | "cancelled" | null {
+  if (status === "ERROR" || (finishedReason && finishedReason !== "interrupted")) {
+    return null;
+  }
+  if (finishedReason === "interrupted" || UNFINISHED_NOT_FAILED.has(status)) {
+    return "cancelled";
+  }
+  return status === "SUCCESS" ? "end_turn" : null;
 }
 
 const withTimeout = <T>(promise: Promise<T> | void, ms = 3000): Promise<T | void> => {
@@ -412,19 +438,25 @@ export class AgyProcess {
       }
     } else if (event.event === "result" && event.result) {
       const res = event.result;
-      this.logger?.log(`[AgyProcess] Result event: status=${res.status}`);
+      const early = res.finished_reason ? `, finished_reason=${res.finished_reason}` : "";
+      this.logger?.log(`[AgyProcess] Result event: status=${res.status}${early}`);
       if (res.error) {
         this.logger?.error(`[AgyProcess] Result error: ${res.error}`);
       }
 
-      if (res.status === "ERROR" && this.currentTurnReject) {
-        // agy could not run the turn (a sign-in that did not finish, a 401 or 503 from the model API, …): fail it with
-        // agy's own message, so the ACP client can retry it or say so, instead of ending it as if agy had answered
+      const stopReason = stopReasonOf(res.status, res.finished_reason);
+      if (!stopReason && this.currentTurnReject) {
+        // agy could not run or finish the turn (a sign-in that did not finish, a 401 or 503 from the model API, …):
+        // fail it with agy's own message, so the ACP client can retry it or say so, instead of ending it as if agy had
+        // answered
         const reject = this.currentTurnReject;
         this.currentTurnResolve = null;
         this.currentTurnReject = null;
         this.currentTurnCallbacks = null;
-        const message = String(res.error || "agy ended the run with an error").slice(0, 500);
+        const fallback = res.status === "ERROR"
+          ? "agy ended the run with an error"
+          : `agy did not finish the run (status=${res.status}${early})`;
+        const message = String(res.error || fallback).slice(0, 500);
         reject(new AgyRunError(message, isSignInError(res.error) ? "sign-in" : "error-result", !this.hasOutputThisTurn));
       } else {
         // If text was not streamed via text_delta but arrived in res.response, deliver it
@@ -437,8 +469,7 @@ export class AgyProcess {
           await this.currentTurnCallbacks.onUsage(res.usage);
         }
 
-        if (this.currentTurnResolve) {
-          const stopReason = res.status === "CANCELLED" ? "cancelled" : "end_turn";
+        if (this.currentTurnResolve && stopReason) {
           this.currentTurnResolve(stopReason);
           this.currentTurnResolve = null;
           this.currentTurnReject = null;
