@@ -55,8 +55,11 @@ Dependabot proposes updates weekly, each release at least a week old. It leaves 
   (`@typescript/typescript6`) for typescript-eslint. This is the setup the TypeScript 7.0 release notes recommend.
 
 Update those by hand: the ACP SDK and OpenTelemetry together with the agent images that install this package, vitest when
-Node 20 leaves the matrix, and the two TypeScript aliases with `npm install -D "@typescript/native@npm:typescript@^7.x.y"`
-and `"typescript@npm:@typescript/typescript6@^6.x.y"`. Keep the second one until typescript-eslint accepts TypeScript 7.
+Node 20 leaves the matrix, and the two TypeScript aliases with `npm install -D -E "@typescript/native@npm:typescript@7.x.y"`
+and `npm install -D "typescript@npm:@typescript/typescript6@^6.x.y"`. Keep `@typescript/native` pinned to an exact version:
+typescript-eslint names it as an optional peer, and with a `^` range a new TypeScript release that satisfies that peer can
+make `npm ci` reject the lockfile on Node 20 and 22. Keep the `typescript` alias until typescript-eslint accepts
+TypeScript 7.
 
 ## Security
 
